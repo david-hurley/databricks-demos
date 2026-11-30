@@ -34,7 +34,9 @@ For every job you can see, the tool:
    or `not assessed`) and lists anything it couldn't analyze.
 
 It never runs, creates or edits a job or cluster. The only writes are its report files, in your
-workspace folder, and, if you ask for them, three Delta tables in a Hive metastore schema.
+workspace folder, and, if you ask for them, three Delta tables in a Hive metastore schema. Its API
+client refuses every other write call, and it won't append to existing `runs`, `jobs` or
+`findings` tables that it didn't create.
 
 Rule coverage for a move to 17.3 LTS (Spark 4.0, Scala 2.13, Python 3.12, pandas 2.2.3,
 NumPy 2.1.3, PyArrow 19.0.1):
@@ -61,7 +63,7 @@ Requirements: classic compute on DBR 13.3 LTS or later (Python 3.10+). No packag
 1. Copy the project into the workspace:
 
    ```
-   databricks workspace import-dir ./hms-runtime-assessment /Workspace/Users/<you>/dbr-assess --profile <profile>
+   databricks workspace import-dir ./dbr-upgrade-assessment /Workspace/Users/<you>/dbr-assess --profile <profile>
    ```
 
 2. Run `notebooks/preflight` on the cluster you'll use. In a minute or two it checks the
@@ -71,8 +73,8 @@ Requirements: classic compute on DBR 13.3 LTS or later (Python 3.10+). No packag
    (`target_dbr` defaults to `17.3`). Leave `job_ids` empty to assess every job you can see,
    or list a few to start.
 4. Run all cells. The report appears at the bottom of the notebook, and the notebook prints
-   where it saved `report.md`, `report.html` and `assessment.json`. If `output_schema` is set,
-   rows are appended to `<schema>.runs`, `<schema>.jobs` and `<schema>.findings`.
+   where it saved `report.md`, `report.html` and `assessment.json`. If you set `output_schema`
+   (empty by default), rows are appended to `<schema>.runs`, `<schema>.jobs` and `<schema>.findings`.
 
 If importing from workspace files doesn't work on your cluster, build the wheel with
 `uv build --wheel`, upload it to DBFS and replace the `sys.path` cell with
@@ -83,7 +85,10 @@ If importing from workspace files doesn't work on your cluster, build the wheel 
 It runs as the notebook's user and sees what that user sees: jobs they can view, the code those
 jobs run, and the clusters they can read. To include everything, run it as a workspace admin.
 The LLM review needs `CAN QUERY` on the endpoint. The tables need permission to create a schema
-in the Hive metastore, or an existing schema you can write to.
+in the Hive metastore, or an existing schema you can write to. The reports and tables hold job
+names, paths and code snippets from every job the runner can see. Without table access control,
+anyone on a no-isolation cluster can read a Hive metastore table, so keep the tables off when an
+admin runs the tool, or put them in a schema only the right people can read.
 
 ### From a laptop
 
@@ -103,7 +108,10 @@ dbr-assess --profile <profile> --target 17.3 --job-id 123 --out ./assessment
 - Pattern rules carry a confidence level. `low` means check by hand: for example, the
   `DataFrame.append` rule goes by variable names.
 - The LLM review sends each job's code to the serving endpoint you name, in the same
-  workspace.
+  workspace. It refuses endpoints that forward requests to an external model provider. If the
+  endpoint has inference tables or AI Gateway logging turned on, the code is stored there too.
+- A job is "no issues found" only when the code of every task on classic compute was read;
+  otherwise it is "not assessed", and its "Not analyzed" list says what was missed.
 
 ## Development
 

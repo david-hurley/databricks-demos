@@ -27,7 +27,7 @@ The fixtures include look-alike lines (`results.append`, `np.float64`, `TRY_CAST
 ## Running it
 
 Sign in first (`databricks auth login --profile <profile>`). Then, from
-`hms-runtime-assessment/`:
+`dbr-upgrade-assessment/`:
 
 ```
 uv run --no-project --python 3.10 python validation/harness.py offline

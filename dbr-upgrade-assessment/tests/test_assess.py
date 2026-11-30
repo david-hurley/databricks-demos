@@ -1,5 +1,6 @@
 import json
 
+import pytest
 from fakes import USER_HOME, FakeApi, FakeSpark, job, magic, notebook
 
 from dbr_assess.assess import AssessmentConfig, run_assessment
@@ -144,7 +145,8 @@ def test_reports_cover_every_job_and_escape_html(tmp_path):
     result = run_assessment(api, AssessmentConfig(), log=lambda _: None)
     markdown = to_markdown(result)
     assert "| blocked | 0 |" in markdown and "| needs changes | 1 |" in markdown
-    assert "nightly <etl>" in markdown and "PD001" in markdown and "Static analysis only" in markdown
+    assert "nightly &lt;etl&gt;" in markdown and "<etl>" not in markdown  # shows instead of vanishing
+    assert "PD001" in markdown and "Static analysis only" in markdown
     page = to_html(result)
     assert "nightly &lt;etl&gt;" in page and "nightly <etl>" not in page
     data = json.loads(to_json(result))
@@ -170,3 +172,67 @@ def test_tables_get_rows_in_schema_column_order():
     first = dict(zip(columns, findings.rows[0]))
     assert first["job_id"] == 1 and first["severity"] in ("blocker", "high")
     assert len(findings.rows) == len(result.findings) and findings.mode == "append"
+    assert "mergeSchema" not in findings.write.options  # never changes an existing table's schema
+
+
+def test_tables_are_not_written_into_a_schema_holding_other_tables():
+    result = run_assessment(_workspace_api(), AssessmentConfig(job_ids=[1]), log=lambda _: None)
+    spark = FakeSpark(tables={"ops.jobs": ["job_id", "owner", "sla_minutes"]})
+    with pytest.raises(ValueError, match="ops.jobs already exists"):
+        write_tables(spark, result, "ops")
+    assert spark.saved == {}  # refused before writing any of the three tables
+
+
+def _one_job(*tasks, **workspace) -> FakeApi:
+    return FakeApi([job(1, "j", list(tasks))], workspace=workspace)
+
+
+def _assess(api: FakeApi, **config):
+    return run_assessment(api, AssessmentConfig(include_run_history=False, **config), log=lambda _: None)
+
+
+def test_shared_code_keeps_the_severity_of_its_strictest_cluster():
+    shared = {"notebook_task": {"notebook_path": MAIN}}
+    ansi_off = {"spark_version": "13.3.x-scala2.12", "spark_conf": {"spark.sql.ansi.enabled": "false"}}
+    api = _one_job(
+        {"task_key": "a_ansi_off", "new_cluster": ansi_off, **shared},
+        {"task_key": "b_ansi_on", "new_cluster": {"spark_version": "13.3.x-scala2.12"}, **shared},
+        **{MAIN: ("NOTEBOOK", "PYTHON", notebook('spark.sql("SELECT CAST(code AS INT) FROM t")'))},
+    )
+    [assessment] = _assess(api).jobs
+    [cast] = [finding for finding in assessment.findings if finding.rule_id == "ANSI001"]
+    assert (cast.severity.label, cast.task_key) == ("medium", "b_ansi_on")
+    assert assessment.readiness == "review"
+
+
+def test_a_job_with_unread_code_is_not_reported_clean():
+    api = _one_job(
+        {"task_key": "read", "new_cluster": {"spark_version": "16.4.x-scala2.12"},
+         "notebook_task": {"notebook_path": f"{USER_HOME}/clean"}},
+        {"task_key": "unread", "new_cluster": {"spark_version": "13.3.x-scala2.12"},
+         "notebook_task": {"notebook_path": f"{USER_HOME}/gone"}},
+        **{f"{USER_HOME}/clean": ("NOTEBOOK", "PYTHON", notebook("print('ok')"))},
+    )
+    [assessment] = _assess(api).jobs
+    assert (assessment.readiness, assessment.assessed_tasks, assessment.cluster_tasks) == ("not assessed", 1, 2)
+
+
+def test_an_unexpected_job_shape_is_reported_and_the_run_continues():
+    api = FakeApi([
+        job(1, "odd", [{"task_key": "a", "new_cluster": {"spark_version": "13.3.x-scala2.12"},
+                        "notebook_task": None}]),
+        job(2, "jar", [{"task_key": "a", "new_cluster": {"spark_version": "13.3.x-scala2.12"},
+                        "spark_jar_task": {"main_class_name": "com.example.Main"}}]),
+    ])
+    result = _assess(api, job_ids=[1, 2])
+    odd, jar = result.jobs
+    assert odd.readiness == "not assessed" and odd.error.startswith("assessment failed (AttributeError")
+    assert jar.readiness == "blocked"
+
+
+def test_the_job_limit_is_stated_in_the_report():
+    api = FakeApi([job(i, f"job {i}", [{"task_key": "q", "sql_task": {"warehouse_id": "w"}}]) for i in range(4)])
+    result = _assess(api, max_jobs=3)
+    assert len(result.jobs) == 3 and result.errors == []
+    assert "Only the first 3 jobs were assessed" in to_markdown(result)
+    assert not _assess(api, max_jobs=4).notes

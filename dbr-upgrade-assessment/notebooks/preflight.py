@@ -23,6 +23,7 @@ dbutils.widgets.text("schema_location", "")
 # COMMAND ----------
 
 import base64
+import itertools
 import json
 import os
 import platform
@@ -37,6 +38,7 @@ TOKEN = context.apiToken().get()
 results = []
 
 
+# A bare client for the checks that must work before (or without) the package import.
 def call(method, path, params=None, *, body=None):
     url = HOST + path + ("?" + urllib.parse.urlencode(params) if params else "")
     request = urllib.request.Request(
@@ -101,14 +103,23 @@ package = {}
 def check_import():
     sys.path.insert(0, os.path.join(project_root, "src"))
     import dbr_assess
-    from dbr_assess.api import ApiClient
+    from dbr_assess.api import ApiClient, ApiError, dbfs_api_path
     from dbr_assess.inventory import InventoryBuilder
+    from dbr_assess.llm import LlmReviewer
     from dbr_assess.sources import SourceCollector
 
-    package.update(api=ApiClient.from_notebook(dbutils), InventoryBuilder=InventoryBuilder,
-                   SourceCollector=SourceCollector)
+    package.update(api=ApiClient.from_notebook(dbutils), ApiError=ApiError, dbfs_api_path=dbfs_api_path,
+                   InventoryBuilder=InventoryBuilder, LlmReviewer=LlmReviewer, SourceCollector=SourceCollector)
     record("Import the package", "PASS",
-           f"dbr_assess {dbr_assess.__version__} from {project_root}/src")
+           f"dbr_assess {dbr_assess.__version__} from {os.path.dirname(dbr_assess.__file__)}")
+
+
+def package_missing(name):
+    """The remaining checks use the tool's own API client, so they need the import."""
+    if "api" in package:
+        return False
+    record(name, "SKIP", "the package didn't import")
+    return True
 
 
 run_check("Runtime", check_runtime)
@@ -125,24 +136,17 @@ sample = {"jobs": [], "notebook": None, "dbfs": None, "cluster": None}
 
 
 def check_jobs():
+    if package_missing("List jobs"):
+        return
     limit = int(widget("sample_jobs") or 50)
-    token, jobs = None, []
-    while len(jobs) < limit:
-        page = call("GET", "/api/2.1/jobs/list",
-                    {"limit": 25, "expand_tasks": "true", **({"page_token": token} if token else {})})
-        jobs += page.get("jobs", [])
-        token = page.get("next_page_token")
-        if not page.get("has_more") or not token:
-            break
-    sample["jobs"] = jobs[:limit]
-    status = "PASS" if jobs else "WARN"
-    record("List jobs", status, f"{len(sample['jobs'])} job(s) sampled",
+    jobs = list(itertools.islice(package["api"].list_jobs(), limit))
+    sample["jobs"] = jobs
+    record("List jobs", "PASS" if jobs else "WARN", f"{len(jobs)} job(s) sampled",
            "" if jobs else "No jobs are visible to this user; run as a workspace admin to see them all.")
 
 
 def check_parsing():
-    if "InventoryBuilder" not in package:
-        record("Parse your jobs", "SKIP", "the package didn't import")
+    if package_missing("Parse your jobs"):
         return
     builder = package["InventoryBuilder"](package["api"], include_run_history=False)
     kinds, runtimes, task_types, failures = {}, {}, {}, []
@@ -182,15 +186,11 @@ def check_export():
     if not sample["notebook"]:
         record("Export a notebook", "SKIP", "no workspace notebook task in the sample")
         return
-    if "SourceCollector" in package:
-        loaded = package["SourceCollector"](package["api"]).load(sample["notebook"], "workspace", "notebook")
-        if isinstance(loaded, str):
-            record("Export a notebook", "FAIL", loaded, "The user needs read access to the jobs' notebooks.")
-        else:
-            record("Export a notebook", "PASS", f"{sample['notebook']}: {len(loaded.cells())} cells")
-        return
-    exported = call("GET", "/api/2.0/workspace/export", {"path": sample["notebook"], "format": "SOURCE"})
-    record("Export a notebook", "PASS", f"{sample['notebook']}: {len(exported.get('content', ''))} bytes")
+    loaded = package["SourceCollector"](package["api"]).load(sample["notebook"], "workspace", "notebook")
+    if isinstance(loaded, str):
+        record("Export a notebook", "FAIL", loaded, "The user needs read access to the jobs' notebooks.")
+    else:
+        record("Export a notebook", "PASS", f"{sample['notebook']}: {len(loaded.cells())} cells")
 
 
 def check_dbfs():
@@ -198,18 +198,18 @@ def check_dbfs():
     if not path:
         record("Read from DBFS", "SKIP", "no task in the sample uses a DBFS file or init script")
         return
-    api_path = path[len("dbfs:"):] if path.startswith("dbfs:") else path
+    missing = False
     try:
-        call("GET", "/api/2.0/dbfs/read", {"path": api_path, "length": 1024})
+        package["api"].dbfs_read_text(path, 1024)
         rest_ok, rest = True, "readable through the DBFS API"
-    except Exception as error:
-        rest_ok, rest = False, f"not readable through the DBFS API ({error})"[:200]
-    local = "/dbfs" + api_path
+    except package["ApiError"] as error:
+        rest_ok, rest, missing = False, f"not readable through the DBFS API ({error.short})", error.status == 404
+    local = "/dbfs" + package["dbfs_api_path"](path)
     fuse_ok = os.path.exists(local)
     fuse = ("readable at " if fuse_ok else "not visible at ") + local
     if rest_ok or fuse_ok:
         record("Read from DBFS", "PASS", f"{path}: {rest}; {fuse}")
-    elif "RESOURCE_DOES_NOT_EXIST" in rest or "HTTP 404" in rest:
+    elif missing:
         # The API answered; the job just points at a file that isn't there.
         record("Read from DBFS", "WARN", f"{path} doesn't exist, though the DBFS API works",
                "A job references a missing DBFS file; the assessment will list it as not analyzed.")
@@ -242,9 +242,13 @@ def check_endpoint():
     if not name:
         record("LLM endpoint", "SKIP", "no endpoint named; the assessment will use rules only")
         return
-    endpoint = call("GET", f"/api/2.0/serving-endpoints/{urllib.parse.quote(name)}")
-    ready = (endpoint.get("state") or {}).get("ready")
-    record("LLM endpoint", "PASS" if ready in (None, "READY") else "WARN", f"{name}: {ready}")
+    if package_missing("LLM endpoint"):
+        return
+    problem = package["LlmReviewer"](package["api"], name).check_available()
+    if problem:
+        record("LLM endpoint", "WARN", problem, "The assessment will skip the LLM review and use rules only.")
+    else:
+        record("LLM endpoint", "PASS", f"{name} is ready")
 
 
 def check_report_folder():
