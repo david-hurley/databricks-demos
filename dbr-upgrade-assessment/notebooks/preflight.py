@@ -128,7 +128,7 @@ run_check("Sign-in from the notebook", check_sign_in,
           "The notebook context couldn't call the API; check workspace network settings.")
 run_check("Import the package", check_import,
           "Workspace files couldn't be imported on this cluster. Build the wheel, upload it to "
-          "DBFS and install it with %pip instead (see the README).")
+          "DBFS and install it with %pip instead (see docs/reference.md).")
 
 # COMMAND ----------
 
