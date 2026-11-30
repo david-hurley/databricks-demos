@@ -94,7 +94,8 @@ def test_scala_rules_apply_only_to_scala_cells():
         magic("%scala\nval names = rows.map(_.name).to[List]\nimport scala.collection.JavaConversions._"),
     ))
     findings = check_source(source, FROM_13)
-    assert [(f.rule_id, f.location.cell) for f in findings] == [("SC001", 2), ("SC003", 2)]
+    # .to[List] still compiles on Scala 2.13 through Factory, so only the JavaConversions import is flagged.
+    assert [(f.rule_id, f.location.cell) for f in findings] == [("SC003", 2)]
 
 
 def test_dataframe_append_uses_the_variable_name():
@@ -144,7 +145,8 @@ def _task(kind: str, **fields) -> Task:
 
 def test_task_types_that_cannot_be_read_are_findings_and_gaps():
     findings, gaps = check_task(_task("jar", detail="com.example.Main"), FROM_13)
-    assert findings[0].severity == Severity.BLOCKER and "JAR" in gaps[0]
+    # The JAR's code isn't read, so an unverified build is a high-severity review item, not a blocker.
+    assert findings[0].rule_id == "TSK001" and findings[0].severity == Severity.HIGH and "JAR" in gaps[0]
     findings, gaps = check_task(_task("wheel", detail="etl:main"), FROM_13)
     assert findings[0].rule_id == "TSK003" and "wheel etl:main" in gaps[0]
     _, gaps = check_task(_task("notebook", source=TaskSource("etl/main", "git", "notebook")), FROM_13)
@@ -210,3 +212,12 @@ def test_library_rules():
 def test_pin_rules(pin, transition, title):
     finding = check_requirement(parse_requirement(pin), transition, Location(resource="x"))
     assert (finding.title if finding else None) == title
+
+
+def test_pins_for_python_versions_the_target_does_not_run_are_skipped():
+    old_python_only = parse_requirement('pandas==1.5.3; python_version < "3.12"')
+    newer_python_only = parse_requirement('pandas==1.5.3; python_version >= "3.12"')
+    # 17.3 LTS runs Python 3.12, so the first pin is never installed there.
+    assert check_requirement(old_python_only, FROM_13, Location(resource="x")) is None
+    finding = check_requirement(newer_python_only, FROM_13, Location(resource="x"))
+    assert finding.title == "pandas pinned below 2.0"

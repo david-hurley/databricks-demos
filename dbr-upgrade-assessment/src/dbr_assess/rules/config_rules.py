@@ -131,10 +131,12 @@ def check_task(task: Task, transition: Transition) -> tuple[list[Finding], list[
         gaps.append(f"task {task.key}: JAR code is not analyzed")
         if _jvm_change(transition):
             findings.append(Finding(
-                "TSK001", Severity.BLOCKER, "scala-2.13", "JAR task needs a Spark 4.0 / Scala 2.13 build",
-                f"Main class {task.detail or '?'}. A JAR compiled for Scala 2.12 and Spark 3 won't "
-                "load on 17.3 LTS, which runs Scala 2.13, Spark 4.0 and Java 17.",
-                "Rebuild the JAR against Spark 4.0.0, Scala 2.13 and JDK 17, then test it on 17.3.",
+                "TSK001", Severity.HIGH, "scala-2.13", "JAR task's build is unverified for 17.3 LTS",
+                f"Main class {task.detail or '?'}. This tool doesn't read JAR code, so it can't tell "
+                "whether the JAR was built for Scala 2.13. A JAR compiled for Scala 2.12 and Spark 3 "
+                "won't load on 17.3 LTS, which runs Scala 2.13, Spark 4.0 and Java 17.",
+                "Confirm the JAR is built for Spark 4.0.0, Scala 2.13 and JDK 17, rebuild it if not, "
+                "then test it on 17.3.",
                 "medium", SCALA_213, location=where,
             ))
     elif task.type == "spark_submit":
@@ -151,10 +153,9 @@ def check_task(task: Task, transition: Transition) -> tuple[list[Finding], list[
         if _python_change(transition):
             findings.append(Finding(
                 "TSK003", Severity.MEDIUM, "libraries", "Wheel task code isn't analyzed",
-                f"Entry point {task.detail}. The wheel's code can hit the same Python 3.12, "
-                "pandas 2, NumPy 2 and PySpark 4.0 changes as notebook code.",
-                "Run the wheel's tests on Python 3.12 with pandas 2.2, NumPy 2.1 and PySpark 4.0, "
-                "or point this tool at its source.",
+                f"Entry point {task.detail}. The wheel's code can hit the same Python and library "
+                "changes as notebook code on the selected target.",
+                f"Run the wheel's tests on {transition.target.describe()}, or point this tool at its source.",
                 "medium", PYSPARK_GUIDE, location=where,
             ))
     elif task.type == "dbt" and _spark4(transition):
@@ -218,14 +219,14 @@ def check_compute(compute: Compute, transition: Transition) -> list[Finding]:
         findings.append(Finding(
             "CMP004", Severity.HIGH, "runtime", "Custom container image",
             f"Image {compute.docker_image} is built for the current runtime.",
-            "Rebuild the image on a 17.3-compatible Databricks base image.", "medium",
+            f"Rebuild the image on a {transition.target.label}-compatible Databricks base image.", "medium",
             CONTAINERS_DOC, location=where,
         ))
     if compute.data_security_mode in _LEGACY_ACCESS_MODES:
         findings.append(Finding(
             "CMP005", Severity.MEDIUM, "access-mode", "Legacy access mode",
             f"data_security_mode {compute.data_security_mode} is a legacy access mode.",
-            "Confirm it's still available on 17.3 in your workspace, or move to dedicated mode.",
+            f"Confirm it's still available on {transition.target.label} in your workspace, or move to dedicated mode.",
             "low", location=where,
         ))
     if _spark4(transition):
@@ -257,7 +258,8 @@ def check_compute(compute: Compute, transition: Transition) -> list[Finding]:
             if _PYTHON_PATH.search(str(value)):
                 findings.append(Finding(
                     "CMP009", Severity.MEDIUM, "python-3.12", "Environment variable names an old Python",
-                    f"{key} points at a Python 3.x path that won't exist on 17.3 (Python 3.12).",
+                    f"{key} points at a Python 3.x path that won't exist on {transition.target.label} "
+                    f"(Python {transition.target.python}).",
                     "Use /databricks/python3/bin/python3 or remove the override.", "medium",
                     PYTHON_312, location=where, snippet=f"{key}={value}",
                 ))
@@ -267,14 +269,14 @@ def check_compute(compute: Compute, transition: Transition) -> list[Finding]:
             findings.append(Finding(
                 "CMP010", Severity.MEDIUM, "init-scripts", "Init script stored on DBFS",
                 f"{destination}: init scripts on DBFS are end-of-life.",
-                "Move it to workspace files or cloud storage, and confirm it runs on 17.3.",
+                f"Move it to workspace files or cloud storage, and confirm it runs on {transition.target.label}.",
                 "medium", INIT_SCRIPTS_DOC, location=where,
             ))
         if kind not in ("dbfs", "workspace", "volumes"):
             findings.append(Finding(
                 "CMP011", Severity.INFO, "init-scripts", "Init script not read",
                 f"{destination or script} is in {kind} storage, which this tool doesn't read.",
-                "Check it for python3.x paths, pip pins and OS packages that change on 17.3.",
+                f"Check it for python3.x paths, pip pins and OS packages that change on {transition.target.label}.",
                 "high", INIT_SCRIPTS_DOC, location=where,
             ))
     return findings
@@ -329,9 +331,9 @@ def check_libraries(libraries: list[dict], transition: Transition, resource: str
             if _python_change(transition):
                 findings.append(Finding(
                     "LIB005", Severity.LOW, "libraries", "Wheel library isn't analyzed",
-                    f"{library['whl']}: its code can hit the same Python 3.12, pandas 2 and "
-                    "NumPy 2 changes as notebook code.",
-                    "Check it installs and runs on Python 3.12.", "medium", LIBRARIES_DOC,
+                    f"{library['whl']}: its code can hit the same Python and library changes as "
+                    "notebook code on the selected target.",
+                    f"Check it installs and runs on {transition.target.label}.", "medium", LIBRARIES_DOC,
                     location=where,
                 ))
         elif "pypi" in library:
@@ -344,6 +346,8 @@ def check_libraries(libraries: list[dict], transition: Transition, resource: str
 
 
 def check_requirement(requirement: Requirement, transition: Transition, where: Location) -> Finding | None:
+    if not requirement.applies_to_python(transition.target.python):
+        return None  # e.g. pandas==1.5.3; python_version < "3.12" isn't installed on 3.12
     if requirement.name in _CONFLICTING_PACKAGES:
         return Finding(
             "PIN001", Severity.HIGH, "libraries", f"{requirement.name} installed as a library",
@@ -359,7 +363,7 @@ def check_requirement(requirement: Requirement, transition: Transition, where: L
             return Finding(
                 "PIN002", rule.severity, "libraries", rule.title,
                 f"{requirement.text}: {rule.detail}",
-                f"Raise or remove the {requirement.name} pin, then test on 17.3.",
+                f"Raise or remove the {requirement.name} pin, then test on {transition.target.label}.",
                 rule.confidence, rule.reference, location=where, snippet=requirement.text,
             )
     return None

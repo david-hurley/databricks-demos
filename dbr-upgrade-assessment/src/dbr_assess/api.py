@@ -1,8 +1,8 @@
-"""Dependency-free client for the Databricks REST APIs the assessment uses.
+"""Dependency-free, GET-only client for the Databricks REST APIs.
 
-Every call is a read or an export, except the report upload into the caller's
-own workspace folder (``mkdirs`` / ``import_file``) and the optional LLM query.
-The client refuses any other write unless it is built with ``allow_writes=True``.
+Model invocations require explicit opt-in when constructing the client. Every other
+request is GET-only: the assessment cannot upload files, create tables, run jobs,
+or change clusters through this client. Validation is offline-only.
 """
 
 from __future__ import annotations
@@ -21,7 +21,6 @@ from . import __version__
 
 _RETRY_STATUSES = {429, 500, 502, 503, 504}
 _DBFS_CHUNK = 1_000_000  # the DBFS read API returns at most 1 MB per call
-_ALLOWED_WRITES = ("/api/2.0/workspace/mkdirs", "/api/2.0/workspace/import")
 
 
 class ApiError(Exception):
@@ -64,7 +63,7 @@ class ApiClient:
         timeout: float = 60.0,
         retries: int = 3,
         sleep: Callable[[float], None] = time.sleep,
-        allow_writes: bool = False,
+        allow_endpoint_invocations: bool = False,
     ):
         if not host:
             raise ValueError("a workspace host is required")
@@ -74,7 +73,7 @@ class ApiClient:
         self._timeout = timeout
         self._retries = retries
         self._sleep = sleep
-        self._allow_writes = allow_writes
+        self._allow_endpoint_invocations = allow_endpoint_invocations
 
     @classmethod
     def from_token(cls, host: str, token: str, **kwargs) -> "ApiClient":
@@ -107,6 +106,14 @@ class ApiClient:
     def post(self, path: str, body: dict, **kwargs) -> dict:
         return self.request("POST", path, body=body, **kwargs)
 
+    def _mutation_allowed(self, method: str, path: str) -> bool:
+        """Allow only model queries explicitly enabled by the caller."""
+        return (
+            self._allow_endpoint_invocations
+            and method == "POST"
+            and _is_endpoint_invocation(path)
+        )
+
     def request(
         self,
         method: str,
@@ -116,7 +123,7 @@ class ApiClient:
         body: dict | None = None,
         timeout: float | None = None,
     ) -> dict:
-        if method != "GET" and not self._allow_writes and not _is_allowed_write(path):
+        if method != "GET" and not self._mutation_allowed(method, path):
             raise PermissionError(f"dbr-assess is read-only: refusing {method} {path}")
         url = self.host + path
         if params:
@@ -137,13 +144,13 @@ class ApiClient:
                     payload = response.read()
             except urllib.error.HTTPError as error:
                 raw = error.read().decode("utf-8", "replace")
-                if error.code in _RETRY_STATUSES and attempt < self._retries:
+                if method == "GET" and error.code in _RETRY_STATUSES and attempt < self._retries:
                     self._sleep(2 ** attempt)
                     continue
                 raise _api_error(error.code, raw, path) from None
             # URLError, read timeouts and dropped connections are all OSError or HTTPException.
             except (OSError, http.client.HTTPException) as error:
-                if attempt < self._retries:
+                if method == "GET" and attempt < self._retries:
                     self._sleep(2 ** attempt)
                     continue
                 reason = getattr(error, "reason", None) or error
@@ -227,31 +234,15 @@ class ApiClient:
             f"/serving-endpoints/{urllib.parse.quote(name, safe='')}/invocations", payload, timeout=timeout
         )
 
-    # -- report output -------------------------------------------------------
+    # -- identity ------------------------------------------------------------
 
     def current_user(self) -> str:
         return self.get("/api/2.0/preview/scim/v2/Me").get("userName", "")
 
-    def mkdirs(self, path: str) -> None:
-        self.post("/api/2.0/workspace/mkdirs", {"path": workspace_api_path(path)})
 
-    def import_file(self, path: str, content: bytes) -> None:
-        self.post(
-            "/api/2.0/workspace/import",
-            {
-                "path": workspace_api_path(path),
-                "format": "AUTO",
-                "content": base64.b64encode(content).decode("ascii"),
-                "overwrite": True,
-            },
-        )
-
-
-def _is_allowed_write(path: str) -> bool:
-    if posixpath.normpath(path) != path:  # no "..", which a server could resolve elsewhere
+def _is_endpoint_invocation(path: str) -> bool:
+    if posixpath.normpath(path) != path:
         return False
-    if path in _ALLOWED_WRITES:
-        return True
     return path.startswith("/serving-endpoints/") and path.endswith("/invocations")
 
 

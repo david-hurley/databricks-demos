@@ -27,11 +27,14 @@ from .runtimes import RuntimeFacts, Transition, facts_for, facts_for_key, parse_
 from .sources import ANALYZED_LANGUAGES, SourceCollector, SourceFile, origin_of
 
 READINESS_ORDER = ("blocked", "needs changes", "review", "no issues found", "not assessed")
+_UNREAD_SOURCE_TASKS = {
+    "notebook", "python_file", "sql_file", "wheel", "jar", "spark_submit", "dbt", "unknown",
+}
 
 
 @dataclass
 class AssessmentConfig:
-    target: str = "17.3"
+    target: str = "16.4"
     job_ids: list[int] = field(default_factory=list)
     name_contains: str | None = None
     max_jobs: int = 200
@@ -99,6 +102,8 @@ def run_assessment(
     baseline: dict | None = None,
     log: Callable[[str], None] = print,
 ) -> AssessmentResult:
+    if config.max_jobs < 0:
+        raise ValueError("max_jobs must be zero (unlimited) or a positive integer")
     target = facts_for(parse_target(config.target))
     result = AssessmentResult(
         run_id=uuid.uuid4().hex[:12],
@@ -248,35 +253,42 @@ def _oldest(transitions: list[Transition]) -> Transition:
 def _task_sources(
     task: Task, collector: SourceCollector, gaps: list[str]
 ) -> tuple[list[SourceFile], bool]:
-    """The task's code, the notebooks it %runs, its requirements files and init scripts.
-
-    Also returns whether the task's own code was read; tasks without a source
-    file (JAR, wheel, spark-submit) count as read because only their
-    configuration can be assessed.
-    """
+    """The task's code and dependencies, and whether all relevant code was analyzed."""
     files: list[SourceFile] = []
-    code_read = task.source is None
+    code_read = task.source is None and task.type not in _UNREAD_SOURCE_TASKS
     if task.source and task.source.origin != "git":
         collected = collector.collect(task.source.path, task.source.origin, task.source.kind)
         files.extend(collected.files)
         gaps.extend(collected.gaps)
-        code_read = bool(collected.files)
+        code_read = bool(collected.files) and not collected.gaps
+    supporting_code_read = True
     singles: list[tuple[str, str, str]] = []
     for library in [*task.libraries, *task.compute.libraries]:
         if "requirements" in library:
             path = str(library["requirements"])
             singles.append((path, origin_of(path), "requirements"))
+        for artifact in ("whl", "jar", "egg"):
+            if artifact in library:
+                gaps.append(f"{library[artifact]}: binary library code is not analyzed")
+                supporting_code_read = False
     for script in task.compute.init_scripts:
         kind, destination = init_script_destination(script)
         if destination and kind in ("workspace", "dbfs"):
             singles.append((destination, kind, "init_script"))
+        elif destination:
+            gaps.append(f"{destination}: {kind} init script is not analyzed")
+            supporting_code_read = False
     for path, origin, kind in singles:
         loaded = collector.load(path, origin, kind)
         if isinstance(loaded, str):
             gaps.append(loaded)
+            supporting_code_read = False
         else:
             files.append(loaded)
-    return files, code_read
+            if loaded.truncated:
+                gaps.append(f"{path}: only the first {collector.max_bytes} bytes were analyzed")
+                supporting_code_read = False
+    return files, code_read and supporting_code_read
 
 
 def pin_findings(source: SourceFile, transition: Transition) -> list[Finding]:

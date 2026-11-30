@@ -66,6 +66,7 @@ class SourceFile:
     kind: str  # "notebook" | "file" | "sql_file" | "init_script" | "requirements"
     text: str
     origin: str = "workspace"
+    truncated: bool = False
 
     @property
     def is_notebook(self) -> bool:
@@ -193,6 +194,18 @@ def resolve_reference(target: str, base_dir: str) -> str:
     return posixpath.normpath(posixpath.join(base_dir, target))
 
 
+def dbfs_local_path(path: str, root: str) -> str:
+    """Resolve a DBFS path under its local root, rejecting traversal and symlink escapes."""
+    api_path = dbfs_api_path(path)
+    if ".." in api_path.split("/"):
+        raise ValueError("DBFS paths can't contain '..'")
+    resolved_root = os.path.realpath(root)
+    resolved_path = os.path.realpath(resolved_root.rstrip("/") + api_path)
+    if os.path.commonpath((resolved_root, resolved_path)) != resolved_root:
+        raise ValueError("DBFS path escapes its local root")
+    return resolved_path
+
+
 @dataclass
 class CollectedSources:
     files: list[SourceFile] = field(default_factory=list)
@@ -222,6 +235,10 @@ class SourceCollector:
             local_dbfs_root = "/dbfs" if os.path.isdir("/dbfs") else None
         self._local_dbfs_root = local_dbfs_root
 
+    @property
+    def max_bytes(self) -> int:
+        return self._max_bytes
+
     def collect(self, path: str, origin: str, kind: str) -> CollectedSources:
         collected = CollectedSources()
         seen: set[tuple[str, str]] = set()
@@ -236,9 +253,20 @@ class SourceCollector:
                 collected.gaps.append(loaded)
                 continue
             collected.files.append(loaded)
-            if depth >= self._max_depth or loaded.kind not in ("notebook", "file"):
+            if loaded.truncated:
+                collected.gaps.append(
+                    f"{loaded.path}: only the first {self._max_bytes} bytes were analyzed"
+                )
+            if loaded.kind not in ("notebook", "file"):
                 continue
-            for reference in find_references(loaded.text, loaded.language):
+            references = find_references(loaded.text, loaded.language)
+            if depth >= self._max_depth:
+                if references:
+                    collected.gaps.append(
+                        f"{loaded.path}: references beyond depth {self._max_depth} were not analyzed"
+                    )
+                continue
+            for reference in references:
                 if reference.target is None:
                     collected.gaps.append(
                         f"{loaded.path}: {reference.kind} reference at {reference.where} "
@@ -281,19 +309,24 @@ class SourceCollector:
             return f"{path}: could not be read ({reason})"
         except OSError as error:
             return f"{path}: could not be read ({error.strerror or error})"
+        except ValueError as error:
+            return f"{path}: could not be read ({error})"
         if isinstance(source, str):
             return source
         if truncated or len(source.text) > self._max_bytes:
             source.text = source.text[: self._max_bytes]
+            source.truncated = True
         return source
 
     def _read_dbfs(self, path: str) -> tuple[str, bool]:
+        if ".." in dbfs_api_path(path).split("/"):
+            raise ValueError("DBFS paths can't contain '..'")
         try:
             return self._api.dbfs_read_text(path, self._max_bytes)
         except ApiError:
             if not self._local_dbfs_root:
                 raise
-        local_path = self._local_dbfs_root.rstrip("/") + dbfs_api_path(path)
+        local_path = dbfs_local_path(path, self._local_dbfs_root)
         with open(local_path, "rb") as handle:
             data = handle.read(self._max_bytes + 1)
         return data[: self._max_bytes].decode("utf-8", "replace"), len(data) > self._max_bytes

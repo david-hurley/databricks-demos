@@ -10,7 +10,9 @@ from validation.oracle import check, expected_markers, load_fixtures, render
 
 def _offline_assessment() -> tuple[dict, OfflineApi]:
     api = OfflineApi()
-    result = run_assessment(api, AssessmentConfig(job_ids=list(api.jobs)), log=lambda _: None)
+    result = run_assessment(
+        api, AssessmentConfig(target="17.3", job_ids=list(api.jobs)), log=lambda _: None
+    )
     return json.loads(to_json(result)), api
 
 

@@ -1,7 +1,8 @@
-"""Optional LLM review of a job's code through a model serving endpoint.
+"""Opt-in LLM review of job code through a model serving endpoint.
 
-The code is sent only to the named serving endpoint in the same workspace;
-endpoints that forward requests to an external model provider are refused.
+Explicit external-model endpoints are refused. Custom endpoints must still be
+trusted: their model code, logging, and network behavior are outside this tool's
+control. Queries can incur serving charges and are never retried automatically.
 """
 
 from __future__ import annotations
@@ -56,7 +57,11 @@ class LlmReviewer:
         ready = (endpoint.get("state") or {}).get("ready")
         if ready and ready != "READY":
             return f"endpoint '{self.endpoint}' is {ready}"
-        served = (endpoint.get("config") or {}).get("served_entities") or []
+        config = endpoint.get("config") or {}
+        served = [
+            *(config.get("served_entities") or []),
+            *(config.get("served_models") or []),
+        ]
         providers = [
             str(entity["external_model"].get("provider") or "unknown")
             for entity in served

@@ -4,11 +4,9 @@
 # MAGIC
 # MAGIC Checks, in this workspace and on this cluster, everything the assessment relies on: the
 # MAGIC Python version, notebook sign-in, importing the package, reading jobs, clusters, notebooks
-# MAGIC and DBFS files, and the tool's own parsing of a sample of your real jobs. It takes a minute
-# MAGIC or two and changes nothing, except:
-# MAGIC
-# MAGIC - it writes and then deletes one small file under `output_folder` (your own folder), and
-# MAGIC - only if you fill in `table_check_schema`, it writes and then drops a one-row table there.
+# MAGIC and DBFS files, and the tool's own parsing of a sample of your real jobs. It makes only
+# MAGIC GET requests and never writes workspace files, tables, jobs, or clusters. Running the
+# MAGIC notebook still consumes the attached cluster and produces normal platform audit records.
 # MAGIC
 # MAGIC Run it before `run_assessment`, on the cluster you plan to use for that.
 
@@ -16,13 +14,9 @@
 
 dbutils.widgets.text("sample_jobs", "50")
 dbutils.widgets.text("llm_endpoint", "")
-dbutils.widgets.text("output_folder", "")
-dbutils.widgets.text("table_check_schema", "")
-dbutils.widgets.text("schema_location", "")
 
 # COMMAND ----------
 
-import base64
 import itertools
 import json
 import os
@@ -38,13 +32,12 @@ TOKEN = context.apiToken().get()
 results = []
 
 
-# A bare client for the checks that must work before (or without) the package import.
-def call(method, path, params=None, *, body=None):
+# A GET-only client for the checks that must work before the package import.
+def call(path, params=None):
     url = HOST + path + ("?" + urllib.parse.urlencode(params) if params else "")
     request = urllib.request.Request(
         url,
-        data=json.dumps(body).encode() if body is not None else None,
-        method=method,
+        method="GET",
         headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
     )
     try:
@@ -87,13 +80,13 @@ def check_runtime():
 
 def check_access_mode():
     cluster_id = spark.conf.get("spark.databricks.clusterUsageTags.clusterId")
-    cluster = call("GET", "/api/2.0/clusters/get", {"cluster_id": cluster_id})
+    cluster = call("/api/2.0/clusters/get", {"cluster_id": cluster_id})
     mode = cluster.get("data_security_mode", "not set")
     record("Access mode", "INFO", f"this cluster: {mode} ({cluster.get('spark_version')})")
 
 
 def check_sign_in():
-    user = call("GET", "/api/2.0/preview/scim/v2/Me").get("userName")
+    user = call("/api/2.0/preview/scim/v2/Me").get("userName")
     record("Sign-in from the notebook", "PASS", f"calls the workspace API as {user}")
 
 
@@ -103,12 +96,12 @@ package = {}
 def check_import():
     sys.path.insert(0, os.path.join(project_root, "src"))
     import dbr_assess
-    from dbr_assess.api import ApiClient, ApiError, dbfs_api_path
+    from dbr_assess.api import ApiClient
     from dbr_assess.inventory import InventoryBuilder
     from dbr_assess.llm import LlmReviewer
     from dbr_assess.sources import SourceCollector
 
-    package.update(api=ApiClient.from_notebook(dbutils), ApiError=ApiError, dbfs_api_path=dbfs_api_path,
+    package.update(api=ApiClient.from_notebook(dbutils),
                    InventoryBuilder=InventoryBuilder, LlmReviewer=LlmReviewer, SourceCollector=SourceCollector)
     record("Import the package", "PASS",
            f"dbr_assess {dbr_assess.__version__} from {os.path.dirname(dbr_assess.__file__)}")
@@ -127,8 +120,7 @@ run_check("Access mode", check_access_mode)
 run_check("Sign-in from the notebook", check_sign_in,
           "The notebook context couldn't call the API; check workspace network settings.")
 run_check("Import the package", check_import,
-          "Workspace files couldn't be imported on this cluster. Build the wheel, upload it to "
-          "DBFS and install it with %pip instead (see docs/reference.md).")
+          "Workspace files couldn't be imported on this cluster. Use the laptop CLI instead.")
 
 # COMMAND ----------
 
@@ -168,10 +160,10 @@ def check_parsing():
                         if storage == "dbfs" and isinstance(value, dict) and not sample["dbfs"]:
                             sample["dbfs"] = value.get("destination")
                 if task.compute.kind == "existing_cluster":
-                    if task.compute.spark_version:
-                        sample["cluster"] = sample["cluster"] or task.compute.label
-                    elif task.compute.note:
+                    if task.compute.note:
                         sample["cluster_error"] = f"{task.compute.label}: {task.compute.note}"
+                    elif task.compute.spark_version:
+                        sample["cluster"] = sample["cluster"] or task.compute.label
             if task.source and task.source.origin == "workspace" and task.source.kind == "notebook":
                 sample["notebook"] = sample["notebook"] or task.source.path
             if task.source and task.source.origin == "dbfs":
@@ -189,6 +181,9 @@ def check_export():
     loaded = package["SourceCollector"](package["api"]).load(sample["notebook"], "workspace", "notebook")
     if isinstance(loaded, str):
         record("Export a notebook", "FAIL", loaded, "The user needs read access to the jobs' notebooks.")
+    elif loaded.truncated:
+        record("Export a notebook", "WARN", f"{sample['notebook']}: exceeds the analysis size limit",
+               "The assessment will mark this source as not fully analyzed.")
     else:
         record("Export a notebook", "PASS", f"{sample['notebook']}: {len(loaded.cells())} cells")
 
@@ -198,33 +193,24 @@ def check_dbfs():
     if not path:
         record("Read from DBFS", "SKIP", "no task in the sample uses a DBFS file or init script")
         return
-    missing = False
-    try:
-        package["api"].dbfs_read_text(path, 1024)
-        rest_ok, rest = True, "readable through the DBFS API"
-    except package["ApiError"] as error:
-        rest_ok, rest, missing = False, f"not readable through the DBFS API ({error.short})", error.status == 404
-    local = "/dbfs" + package["dbfs_api_path"](path)
-    fuse_ok = os.path.exists(local)
-    fuse = ("readable at " if fuse_ok else "not visible at ") + local
-    if rest_ok or fuse_ok:
-        record("Read from DBFS", "PASS", f"{path}: {rest}; {fuse}")
-    elif missing:
-        # The API answered; the job just points at a file that isn't there.
-        record("Read from DBFS", "WARN", f"{path} doesn't exist, though the DBFS API works",
+    loaded = package["SourceCollector"](package["api"]).load(path, "dbfs", "file")
+    if not isinstance(loaded, str):
+        record("Read from DBFS", "PASS", f"{path}: read {len(loaded.text)} characters")
+    elif "not found" in loaded:
+        record("Read from DBFS", "WARN", loaded,
                "A job references a missing DBFS file; the assessment will list it as not analyzed.")
     else:
-        record("Read from DBFS", "FAIL", f"{path}: {rest}; {fuse}",
+        record("Read from DBFS", "FAIL", loaded,
                "DBFS-hosted code will be listed as not analyzed.")
 
 
 def check_cluster():
-    if sample["cluster"]:
-        record("Read an all-purpose cluster", "PASS", sample["cluster"])
-    elif sample.get("cluster_error"):
+    if sample.get("cluster_error"):
         record("Read an all-purpose cluster", "FAIL", sample["cluster_error"],
-               "Tasks on all-purpose clusters will be assessed as an unknown runtime; grant "
-               "CAN ATTACH TO on those clusters or run as a workspace admin.")
+               "Cluster settings or libraries could not be read; grant CAN ATTACH TO on those "
+               "clusters or run as a workspace admin.")
+    elif sample["cluster"]:
+        record("Read an all-purpose cluster", "PASS", sample["cluster"])
     else:
         record("Read an all-purpose cluster", "SKIP", "no task in the sample runs on an all-purpose cluster")
 
@@ -251,41 +237,7 @@ def check_endpoint():
         record("LLM endpoint", "PASS", f"{name} is ready")
 
 
-def check_report_folder():
-    user = call("GET", "/api/2.0/preview/scim/v2/Me").get("userName")
-    folder = (widget("output_folder") or f"/Users/{user}/dbr-assess") + "/preflight"
-    path = f"{folder}/write_check.txt"
-    call("POST", "/api/2.0/workspace/mkdirs", body={"path": folder})
-    call("POST", "/api/2.0/workspace/import", body={
-        "path": path, "format": "AUTO", "overwrite": True,
-        "content": base64.b64encode(b"dbr-assess preflight\n").decode(),
-    })
-    call("POST", "/api/2.0/workspace/delete", body={"path": path})
-    record("Write the report folder", "PASS", f"wrote and deleted a file in {folder}")
-
-
-def check_tables():
-    schema = widget("table_check_schema")
-    if not schema:
-        record("Write result tables", "SKIP", "table_check_schema is empty")
-        return
-    location = widget("schema_location")
-    catalog = spark.sql("SELECT current_catalog()").first()[0]
-    warehouse = spark.conf.get("spark.sql.warehouse.dir", "unknown")
-    spark.sql(f"CREATE SCHEMA IF NOT EXISTS {schema}" + (f" LOCATION '{location}'" if location else ""))
-    table = f"{schema}.dbr_assess_preflight"
-    frame = spark.createDataFrame([("preflight", 1)], "check string, value int")
-    frame.write.format("delta").mode("append").option("mergeSchema", "true").saveAsTable(table)
-    rows = spark.table(table).count()
-    spark.sql(f"DROP TABLE IF EXISTS {table}")
-    record("Write result tables", "PASS",
-           f"wrote, read ({rows} rows) and dropped {table}; default catalog {catalog}, warehouse dir {warehouse}")
-
-
 run_check("LLM endpoint", check_endpoint)
-run_check("Write the report folder", check_report_folder, "Set output_folder to a folder you can write.")
-run_check("Write result tables", check_tables,
-          "Leave output_schema empty in run_assessment, or set schema_location to a path you can write.")
 
 # COMMAND ----------
 
@@ -308,12 +260,8 @@ WHAT_IT_CHECKS = {
     "Read from DBFS": "The tool can read code and init scripts kept on DBFS or mounts.",
     "Read an all-purpose cluster": "The tool can read the runtime and libraries of the all-purpose clusters "
                                    "your jobs use. Otherwise those tasks are assessed as an unknown runtime.",
-    "LLM endpoint": "Optional: the serving endpoint for the LLM code review is ready and keeps code in the "
-                    "workspace. Without one, the assessment uses its rules only.",
-    "Write the report folder": "The tool can save its reports in your workspace folder. It writes one "
-                               "small file there and deletes it.",
-    "Write result tables": "Optional: the tool can save results as Delta tables in the schema you name. "
-                           "It writes a one-row table, reads it back and drops it.",
+    "LLM endpoint": "Optional: explicitly configured external-model endpoints are refused. Custom endpoints "
+                    "must be trusted with job code and can incur serving cost or create inference logs.",
 }
 STATUS_MEANING = {
     "PASS": "works",

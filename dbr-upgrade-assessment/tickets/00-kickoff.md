@@ -13,10 +13,10 @@ tool that only reads job settings and code needs neither, so it works on a Hive 
 
 ## Tasks
 - [x] Oldest runtime the tool must run on: DBR 13.3 / 14.3 LTS (Python 3.10)
-- [x] Target runtime: 17.3 LTS (Spark 4); other targets work as a parameter
+- [x] Default target runtime: 16.4 LTS; 17.3 LTS (Spark 4) and other targets work as a parameter
 - [x] LLM review: optional, rules always run
 
 ## Notes
-- Nothing in the workspace is run or changed; only list/get/export APIs are used.
-- Standard library only, so it installs on any cluster without package access; the LLM review
-  calls the serving endpoint's REST API directly.
+- Nothing in the workspace is run or changed; the default client permits only GET APIs.
+- Standard library only, so it installs on any cluster without package access. Explicit LLM review
+  is the sole exception to GET-only traffic and its invocations are not retried.

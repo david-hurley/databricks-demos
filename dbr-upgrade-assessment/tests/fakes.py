@@ -87,7 +87,8 @@ class FakeApi:
         return self.clusters[cluster_id]
 
     def cluster_libraries(self, cluster_id):
-        return [{"library": library} for library in self.cluster_library_map.get(cluster_id, [])]
+        # Library statuses, as /libraries/cluster-status returns them.
+        return list(self.cluster_library_map.get(cluster_id, []))
 
     def get_status(self, path):
         entry = self.workspace.get(workspace_api_path(path))

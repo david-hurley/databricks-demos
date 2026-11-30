@@ -21,7 +21,8 @@ def test_resolves_each_task_kind_of_compute_source_and_health():
         ], job_clusters=[{"job_cluster_key": "main", "new_cluster": {
             "spark_version": "13.3.x-scala2.12", "spark_conf": {"spark.sql.ansi.enabled": "false"}}}])],
         clusters={"0101-abc": {"cluster_name": "shared etl", "spark_version": "12.2.x-scala2.12"}},
-        cluster_libraries={"0101-abc": [{"pypi": {"package": "numpy==1.21.5"}}]},
+        cluster_libraries={"0101-abc": [
+            {"library": {"pypi": {"package": "numpy==1.21.5"}}, "status": "INSTALLED"}]},
         runs={1: [{"state": {"result_state": "FAILED"}}, {"state": {"result_state": "SUCCESS"}}]},
     )
     built = InventoryBuilder(api).build(api.get_job(1))
@@ -60,6 +61,23 @@ def test_selects_by_name_and_limit_and_fetches_missing_tasks():
     assert [raw["job_id"] for raw in selected] == [1]
     builder.build(selected[0])
     assert api.get_job_calls == [1]
+
+
+def test_only_installed_cluster_libraries_count_as_active():
+    api = FakeApi(
+        [job(5, "j", [{"task_key": "a", "existing_cluster_id": "0101-abc",
+                       "notebook_task": {"notebook_path": "/Users/x/nb"}}])],
+        clusters={"0101-abc": {"cluster_name": "shared", "spark_version": "13.3.x-scala2.12"}},
+        cluster_libraries={"0101-abc": [
+            {"library": {"pypi": {"package": "pandas==1.5.3"}}, "status": "INSTALLED"},
+            {"library": {"pypi": {"package": "numpy==1.21.5"}}, "status": "FAILED"},
+            {"library": {"pypi": {"package": "scipy==1.9.1"}}, "status": "UNINSTALL_ON_RESTART"},
+            {"library": {"pypi": {"package": "requests==2.0"}}, "status": "UNINSTALLED"},
+            {"library": {"pypi": {"package": "pyarrow==8.0.0"}}, "status": "INSTALLING"},
+        ]},
+    )
+    [task] = InventoryBuilder(api, include_run_history=False).build(api.get_job(5)).tasks
+    assert task.compute.libraries == [{"pypi": {"package": "pandas==1.5.3"}}]
 
 
 def test_unreadable_existing_cluster_is_noted():

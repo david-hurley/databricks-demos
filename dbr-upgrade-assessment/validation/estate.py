@@ -133,7 +133,7 @@ def estate(root: str, node_type: str) -> list[JobSpec]:
                 "spark_jar_task": {"main_class_name": "com.example.etl.Main"},
                 "libraries": [{"jar": "dbfs:/FileStore/jars/etl-assembly-1.0.jar"}],
             }]),
-            readiness="blocked",
+            readiness="needs changes",
             config=["TSK001", "LIB003"],
             gaps=["JAR code is not analyzed"],
             optional=True,
