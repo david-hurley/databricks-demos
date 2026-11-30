@@ -1,11 +1,10 @@
-"""Assessment output: Markdown, HTML, JSON, workspace files and Delta tables."""
+"""Assessment output: Markdown, HTML, JSON, and local report files."""
 
 from __future__ import annotations
 
 import html
 import json
 import os
-import re
 from collections import Counter
 
 from .assess import READINESS_ORDER, AssessmentResult, JobAssessment
@@ -18,26 +17,6 @@ DISCLAIMER = (
     "the jobs on the target runtime before switching."
 )
 SEVERITIES = sorted(Severity, reverse=True)
-_SCHEMA_NAME = re.compile(r"^[A-Za-z0-9_`]+(\.[A-Za-z0-9_`]+)?$")
-
-RUN_SCHEMA = (
-    "run_id string, started_at timestamp, finished_at timestamp, target string, "
-    "tool_version string, assessed_on string, job_count int, llm_status string, errors string"
-)
-JOB_SCHEMA = (
-    "run_id string, assessed_at timestamp, target string, job_id bigint, job_name string, "
-    "creator string, readiness string, current_runtimes string, tasks int, tasks_assessed int, "
-    "blocker int, high int, medium int, low int, info int, last_run_state string, "
-    "failing_now boolean, analyzed_sources int, not_analyzed string, llm_reviewed boolean, "
-    "error string"
-)
-FINDING_SCHEMA = (
-    "run_id string, assessed_at timestamp, target string, job_id bigint, job_name string, "
-    "task_key string, rule_id string, origin string, severity string, severity_rank int, "
-    "category string, title string, detail string, fix string, confidence string, "
-    "reference string, path string, cell int, line int, file_line int, resource string, "
-    "location string, snippet string"
-)
 
 
 # -- records ------------------------------------------------------------------
@@ -180,7 +159,7 @@ def _markdown_job(job: JobAssessment) -> list[str]:
         f'### <a id="job-{job.job.job_id}"></a>{_md(job.job.name)} (job {job.job.job_id})',
         "",
         f"Readiness: **{job.readiness}**. Current runtime: {', '.join(job.job.runtimes) or 'unknown'}. "
-        f"Tasks assessed: {job.assessed_tasks} of {len(job.job.tasks)}."
+        f"Tasks assessed: {job.assessed_tasks} of {job.cluster_tasks}."
         + (f" Recent runs: {', '.join(health.states)}." if health and health.states else ""),
     ]
     if health and health.failing:
@@ -296,7 +275,7 @@ def _html_job(job: JobAssessment) -> str:
     parts = [f"<details><summary>{summary}</summary>"]
     parts.append(
         f"<p>Current runtime: {_e(', '.join(job.job.runtimes) or 'unknown')}. "
-        f"Tasks assessed: {job.assessed_tasks} of {len(job.job.tasks)}."
+        f"Tasks assessed: {job.assessed_tasks} of {job.cluster_tasks}."
         + (f" Recent runs: {_e(', '.join(health.states))}." if health and health.states else "")
         + "</p>"
     )
@@ -351,44 +330,3 @@ def write_local(result: AssessmentResult, directory: str) -> list[str]:
             handle.write(content)
         written.append(path)
     return written
-
-
-def write_workspace(api, result: AssessmentResult, folder: str) -> str:
-    """Upload the reports to a workspace folder; returns the run's folder path."""
-    run_folder = f"{folder.rstrip('/')}/{result.started_at:%Y%m%d_%H%M%S}_{result.run_id}"
-    api.mkdirs(run_folder)
-    for name, content in _files(result).items():
-        api.import_file(f"{run_folder}/{name}", content.encode("utf-8"))
-    return run_folder
-
-
-def _columns(ddl: str) -> list[str]:
-    return [column.strip().split(" ")[0] for column in ddl.split(",")]
-
-
-def write_tables(spark, result: AssessmentResult, schema: str, location: str | None = None) -> list[str]:
-    """Append this run to <schema>.runs, <schema>.jobs and <schema>.findings (Delta).
-
-    Refuses, before writing anything, when one of those tables already exists with
-    other columns, so a schema that holds unrelated tables is never changed.
-    """
-    if not _SCHEMA_NAME.match(schema):
-        raise ValueError(f"not a schema name: {schema!r}")
-    if location and "'" in location:
-        raise ValueError("the schema location can't contain quotes")
-    outputs = [
-        (f"{schema}.runs", RUN_SCHEMA, [run_record(result)]),
-        (f"{schema}.jobs", JOB_SCHEMA, [job_record(result, job) for job in result.jobs]),
-        (f"{schema}.findings", FINDING_SCHEMA, finding_records(result)),
-    ]
-    spark.sql(f"CREATE SCHEMA IF NOT EXISTS {schema}" + (f" LOCATION '{location}'" if location else ""))
-    for table, ddl, _ in outputs:
-        if spark.catalog.tableExists(table) and spark.table(table).columns != _columns(ddl):
-            raise ValueError(
-                f"{table} already exists and wasn't written by this version of dbr-assess; "
-                "choose another output schema"
-            )
-    for table, ddl, records in outputs:
-        rows = [tuple(record.get(column) for column in _columns(ddl)) for record in records]
-        spark.createDataFrame(rows, ddl).write.format("delta").mode("append").saveAsTable(table)
-    return [table for table, _, _ in outputs]

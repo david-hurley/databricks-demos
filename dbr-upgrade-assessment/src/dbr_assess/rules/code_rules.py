@@ -477,12 +477,6 @@ CODE_RULES: tuple[CodeRule, ...] = (
     ),
     # --- Scala 2.13 ------------------------------------------------------------
     CodeRule(
-        "SC001", "scala-2.13", ".to[Collection] syntax was removed", Severity.HIGH,
-        SCALA, _rx(r"\.to\[\s*\w+"), _scala213,
-        "Scala 2.13 removed the .to[Collection] syntax (17.3 LTS is Scala 2.13 only).",
-        "Use .to(Collection), e.g. .to(List).", SCALA_213, "high",
-    ),
-    CodeRule(
         "SC002", "scala-2.13", "breakOut was removed", Severity.HIGH,
         SCALA, _rx(r"\bbreakOut\b"), _scala213,
         "collection.breakOut was removed in Scala 2.13.",

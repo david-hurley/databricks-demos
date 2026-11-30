@@ -1,119 +1,98 @@
 # Databricks Runtime upgrade assessment: reference
 
-The simple guide (how to run it, how to read the results) is the [README](../README.md).
+The simple guide is the [README](../README.md).
 
-A read-only tool that reports what will break when a workspace's jobs move to a newer
-Databricks Runtime (17.3 LTS by default). It's built for workspaces on the Hive metastore and
-classic compute: it runs as a notebook on the runtime you already have, needs no Unity Catalog,
-and never runs or changes a job.
-
-## Roadmap
-- [x] `tickets/00-kickoff.md` — Scope and decisions
-- [x] `tickets/01-rules-engine-and-notebook.md` — v0.1: inventory, rules, optional LLM review, reports
-- [x] `tickets/02-workspace-trial.md` — Trial in a UC workspace with an HMS-style estate: all checks pass
-- [ ] `tickets/03-customer-dry-run.md` — First run in the customer workspace; triage false positives
-- [ ] `tickets/04-git-sourced-jobs.md` — Analyze tasks whose code lives in Git
-- [ ] `tickets/05-llm-review.md` — Validate and tune the optional LLM review
-- [ ] `tickets/06-rule-coverage.md` — Verify approximate facts and add rules
+A read-only assessment for jobs moving to a newer Databricks Runtime, **16.4 LTS by default**.
+It supports Hive metastore workspaces and classic compute, needs no Unity Catalog, and never runs
+or changes a customer's job or cluster.
 
 ## What it does
 
-For every job you can see, the tool:
+For every selected job visible to the caller, the tool:
 
-1. Lists the job's tasks and resolves the compute each one runs on: job clusters, task
-   clusters and all-purpose clusters, with their runtime, Spark settings, init scripts,
-   container image and libraries.
-2. Exports each task's code (notebooks, Python files, SQL files) from the workspace or DBFS. It
-   follows `%run`, literal `dbutils.notebook.run(...)` and `%pip install -r` references, and
-   reads requirements files and init scripts stored in the workspace or on DBFS.
-3. Applies 46 code rules and 9 version-pin rules, plus cluster and library checks. Each rule
-   fires only when the job's runtime crosses the version where the behavior changed. For
-   example, NumPy 2 removals aren't reported for a job that already runs NumPy 2.
-4. Optionally sends each job's code and the findings so far to a model serving endpoint for an
-   LLM review. That catches what the patterns can't, such as `numeric_only` defaults and
-   implicit coercion under ANSI mode.
-5. Gives each job a readiness level (`blocked`, `needs changes`, `review`, `no issues found`
-   or `not assessed`) and lists anything it couldn't analyze.
+1. Resolves task compute, runtimes, Spark settings, init scripts, containers, and installed libraries.
+2. Exports notebooks, Python files, and SQL files from the workspace or DBFS. It follows literal
+   `%run`, `dbutils.notebook.run(...)`, and `%pip install -r` references and reads requirements files
+   and supported init scripts.
+3. Applies 45 code rules and 9 version-pin rules, plus cluster and library checks. Rules fire only
+   when the source-to-target transition crosses the relevant behavior change. Python environment
+   markers are evaluated against the target runtime's Python version.
+4. Optionally sends source and existing findings to an explicitly selected model serving endpoint.
+5. Assigns `blocked`, `needs changes`, `review`, `no issues found`, or `not assessed` readiness and
+   lists coverage gaps.
 
-It never runs, creates or edits a job or cluster. The only writes are its report files, in your
-workspace folder, and, if you ask for them, three Delta tables in a Hive metastore schema. Its API
-client refuses every other write call, and it won't append to existing `runs`, `jobs` or
-`findings` tables that it didn't create.
+The default API client is GET-only. It has no workspace report or Delta-table writer and cannot
+create, run, edit, or delete jobs or clusters. Reports are displayed in the notebook or written only
+to the caller's local directory. API reads and notebook execution still produce normal audit records;
+notebook execution consumes the attached cluster.
 
-Rule coverage for a move to 17.3 LTS (Spark 4.0, Scala 2.13, Python 3.12, pandas 2.2.3,
-NumPy 2.1.3, PyArrow 19.0.1):
+## Rule coverage
+
+Targets 16.4 LTS and 17.3 LTS have exact component facts in `src/dbr_assess/runtimes.py`. The 17.3
+target covers Spark 4.0, Scala 2.13, Python 3.12, pandas 2.2.3, NumPy 2.1.3, and PyArrow 19.0.1.
 
 | Area | Examples |
 | :-- | :-- |
-| ANSI mode (on by default) | `CAST`, `.cast("int")`, date parsing, `element_at`; downgraded to info when the cluster sets `spark.sql.ansi.enabled=false` |
-| PySpark 4.0 | pandas API on Spark fails with ANSI on, `to_koalas`, `functions import *` |
-| pandas 2 | `iteritems`, `append`, `Int64Index`, `mad`, removed `read_csv` arguments, `str.replace` regex default |
-| NumPy 1.24 / 2.0 | `np.float_`, `np.NaN`, `np.product`, `np.float`, ... (with the replacement) |
-| Python 3.10–3.12 | `distutils`, `imp`, `collections.Mapping`, unittest aliases, hard-coded `python3.10` paths |
-| DBR 17.3 | `input_file_name()`, Auto Loader incremental listing default, streaming state store defaults |
-| Scala 2.13 | `.to[List]`, `breakOut`, `JavaConversions`, Scala 2.12 Maven coordinates and JARs, JAR tasks |
-| Cluster settings | removed `spark.sql.legacy.*RebaseMode*` settings, DBFS init scripts, custom containers, legacy access modes |
-| Version pins | pandas < 2, PyArrow < 11, NumPy < 1.21, and pins that predate Python 3.12 wheels; `pyspark` or `koalas` installed as a library |
+| ANSI mode | `CAST`, `.cast("int")`, date parsing, `element_at`; informational when ANSI is explicitly off |
+| PySpark 4.0 | pandas API on Spark with ANSI, `to_koalas`, wildcard function imports |
+| pandas 2 | `iteritems`, `append`, `Int64Index`, `mad`, removed `read_csv` arguments |
+| NumPy 1.24 / 2.0 | `np.float_`, `np.NaN`, `np.product`, `np.float`, with replacements |
+| Python 3.10–3.12 | `distutils`, `imp`, `collections.Mapping`, unittest aliases, old Python paths |
+| DBR 17.3 | `input_file_name()`, Auto Loader listing defaults, streaming state-store defaults |
+| Scala 2.13 | `breakOut`, `JavaConversions`, Scala 2.12 Maven coordinates and JARs |
+| Cluster settings | removed rebase settings, DBFS init scripts, custom containers, legacy access modes |
+| Version pins | incompatible pandas/PyArrow/NumPy pins and pins without target-Python wheels |
 
-Component versions per runtime come from the Databricks release notes; see
-`src/dbr_assess/runtimes.py`.
+## Running in a workspace
 
-## Running it in a workspace
+Requirements: an existing classic cluster on DBR 13.3 LTS or later (Python 3.10+), with no packages
+to install. Importing the project creates the tool's own workspace files, as does any optional manual
+wheel upload. The assessment itself performs only reads.
 
-The steps are in the [README](../README.md). Requirements: classic compute on DBR 13.3 LTS or
-later (Python 3.10+), with no packages to install.
-
-The preflight checks the Python version, notebook sign-in, the package import, access to jobs,
-notebooks, clusters and DBFS, and the tool's parsing of a sample of your jobs. The assessment
-notebook's widgets are described at the top of `notebooks/run_assessment` (`target_dbr`
-defaults to `17.3`). It saves `report.md`, `report.html` and `assessment.json` in a new folder
-under `output_folder`. If you set `output_schema` (empty by default), rows are appended to
-`<schema>.runs`, `<schema>.jobs` and `<schema>.findings`.
-
-If importing from workspace files doesn't work on your cluster, build the wheel with
-`uv build --wheel`, upload it to DBFS and replace the `sys.path` cell with
-`%pip install /dbfs/<path>/dbr_assess-0.1.0-py3-none-any.whl`.
+`notebooks/preflight` checks the runtime, sign-in, package import, access to jobs/notebooks/clusters/
+DBFS, and parsing of a job sample. It contains no workspace-file or table write probes.
+`notebooks/run_assessment` displays HTML and exits a JSON summary keyed by job ID. `target_dbr`
+defaults to `16.4`; `max_jobs=0` means unlimited. It has no `output_folder` or `output_schema` mode.
 
 ### Permissions
 
-It runs as the notebook's user and sees what that user sees: jobs they can view, the code those
-jobs run, and the clusters they can read. To include everything, run it as a workspace admin.
-The LLM review needs `CAN QUERY` on the endpoint. The tables need permission to create a schema
-in the Hive metastore, or an existing schema you can write to. The reports and tables hold job
-names, paths and code snippets from every job the runner can see. Without table access control,
-anyone on a no-isolation cluster can read a Hive metastore table, so keep the tables off when an
-admin runs the tool, or put them in a schema only the right people can read.
+The caller sees only jobs, source, and clusters available to its identity. Use selected job IDs and a
+least-privilege identity where possible; workspace admin is needed only for complete estate visibility.
+LLM review additionally needs `CAN QUERY` on the selected endpoint.
 
-### From a laptop
+Reports contain job names, paths, and matching code snippets. Local reports inherit the destination
+directory's protections. Endpoint invocations may also store source in inference tables or AI Gateway
+logs.
 
-```
+## From a laptop
+
+```bash
 uv pip install -e '.[local]'
-dbr-assess --profile <profile> --target 17.3 --job-id 123 --out ./assessment
+dbr-assess --profile <profile> --job-id 123 --out ./assessment
+# Optional target override:
+dbr-assess --profile <profile> --target 17.3 --job-id 123 --out ./assessment-17.3
 ```
+
+`--profile` is required. Without `--llm-endpoint`, every workspace request is a GET and reports are
+written only locally.
 
 ## Limits
 
-- It reads code but runs nothing. "No issues found" means no known pattern matched, not that
-  the job works on the target runtime.
-- It doesn't read code that lives in Git, inside wheels or JARs, in cloud storage or in
-  dynamic `%run` paths. Each job's "Not analyzed" list names what it skipped.
-- ML runtimes are assessed with the standard runtime's library versions. The 10.4 LTS and
-  non-LTS versions are approximate.
-- Pattern rules carry a confidence level. `low` means check by hand: for example, the
-  `DataFrame.append` rule goes by variable names.
-- The LLM review sends each job's code to the serving endpoint you name, in the same
-  workspace. It refuses endpoints that forward requests to an external model provider. If the
-  endpoint has inference tables or AI Gateway logging turned on, the code is stored there too.
-- A job is "no issues found" only when the code of every task on classic compute was read;
-  otherwise it is "not assessed", and its "Not analyzed" list says what was missed.
+- Static analysis cannot prove a job works on the target runtime.
+- Git sources, binary package code, cloud/volume sources, dynamic references, sources beyond the
+  recursion limit, and content beyond the per-file byte limit produce coverage gaps.
+- Unread task code, requirements, init scripts, or binary libraries prevent `no issues found` readiness.
+- ML runtimes use standard-runtime library versions. DBR 10.4 LTS and non-LTS versions are approximate.
+- Pattern rules carry confidence levels; inspect low-confidence findings manually.
+- Explicit external-model endpoints are refused. Custom endpoint code, logging, and downstream network
+  behavior cannot be verified by this tool. Invocations can incur charges and are not retried.
 
 ## Development
 
-```
+```bash
 uv run --no-project --python 3.10 --with pytest python -m pytest -q
+uv run --no-project --python 3.10 python validation/harness.py offline
 ```
 
-`validation/` recreates a Hive metastore customer's job estate in any workspace (legacy job
-settings, legacy code with `expect:` markers, no-isolation clusters) and checks every expected
-finding. That's how to test the tool without a Hive metastore workspace; see
-`validation/README.md`.
+`validation/` is offline-only. It recreates a legacy job estate in memory and checks expected findings
+without importing fixtures, creating jobs, starting compute, or deleting workspace resources.

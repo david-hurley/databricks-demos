@@ -10,6 +10,9 @@ from .runtimes import RuntimeKey, parse_runtime_key
 from .sources import origin_of
 
 CLUSTER_KINDS = frozenset({"job_cluster", "new_cluster", "existing_cluster"})
+# Library statuses from /libraries/cluster-status that mean the library is on the cluster.
+# FAILED, UNINSTALL_ON_RESTART, UNINSTALLED and in-flight states are excluded.
+ACTIVE_LIBRARY_STATUSES = frozenset({"INSTALLED"})
 
 _TASK_TYPES = (
     ("notebook_task", "notebook"),
@@ -202,7 +205,9 @@ class InventoryBuilder:
                 compute = _from_spec(f"all-purpose cluster '{name}'", "existing_cluster", spec)
                 try:
                     compute.libraries = [
-                        status.get("library", {}) for status in self._api.cluster_libraries(cluster_id)
+                        status.get("library", {})
+                        for status in self._api.cluster_libraries(cluster_id)
+                        if str(status.get("status", "")).upper() in ACTIVE_LIBRARY_STATUSES
                     ]
                 except ApiError as error:
                     compute.note = f"cluster libraries could not be read ({error.short})"

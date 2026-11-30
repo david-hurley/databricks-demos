@@ -122,6 +122,40 @@ def test_finds_pip_install_commands(line, args):
     assert pip_install_args(line) == args
 
 
+@pytest.mark.parametrize(
+    "text, python, applies",
+    [
+        ('pandas==1.5.3; python_version < "3.12"', "3.12.3", False),
+        ('pandas==1.5.3; python_version < "3.12"', "3.10.12", True),
+        ("pandas==1.5.3; python_version >= '3.12'", "3.12.3", True),
+        ('numpy<1.26; python_full_version < "3.12.3"', "3.12.3", False),
+        ('numpy<1.26; python_full_version < "3.12.3"', "3.12.2", True),
+        ('numpy<1.26; python_version == "3.*"', "3.12.3", True),
+        ('numpy<1.26; python_version != "3.12"', "3.12.3", False),
+        ('numpy<1.26; python_version == "3.12.*"', "3.12.3", True),
+        ('scipy==1.9.1; "3.10" > python_version', "3.12.3", False),
+        ('pandas==1.5.3; python_version ~= "3.10"', "3.12.3", True),
+        ('pandas==1.5.3; python_version ~= "3.10"', "3.9.5", False),
+        ('pandas==1.5.3; python_version < "3.12" and sys_platform == "linux"', "3.12.3", False),
+        ('pandas==1.5.3; python_version >= "3.12" or extra == "dev"', "3.12.3", True),
+        ('pandas==1.5.3; (python_version < "3.12" or python_version < "3.11") and python_version > "3.9"',
+         "3.12.3", False),
+        ('pandas==1.5.3; sys_platform == "win32"', "3.12.3", True),
+        ('pandas==1.5.3; python_version <', "3.12.3", True),
+        ('pandas==1.5.3; python_version < "abc"', "3.12.3", True),
+        ('pandas==1.5.3; python_version < "3.12"', None, True),
+    ],
+)
+def test_environment_markers_are_evaluated_for_the_target_python(text, python, applies):
+    assert parse_requirement(text).applies_to_python(python) is applies
+
+
+def test_markers_do_not_change_the_requirement_itself():
+    requirement = parse_requirement('pandas[sql]==1.5.3; python_version < "3.12"  # old')
+    assert requirement.name == "pandas" and requirement.specifiers == (("==", "1.5.3"),)
+    assert requirement.markers == 'python_version < "3.12"'
+
+
 def test_requirements_file_lines_keep_their_numbers():
     text = "# pinned for the old runtime\npandas==1.4.4\n\n--extra-index-url https://example.com\nnumpy<1.22  # old\n"
     assert [(number, r.name) for number, r in requirements_from_text(text)] == [(2, "pandas"), (5, "numpy")]

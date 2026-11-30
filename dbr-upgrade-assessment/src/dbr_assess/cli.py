@@ -1,9 +1,9 @@
 """Run the assessment from a laptop with a Databricks CLI profile.
 
-    dbr-assess --profile <profile> --target 17.3 --out ./assessment
+    dbr-assess --profile <profile> --target 16.4 --out ./assessment
 
-The notebook in notebooks/run_assessment.py is the main entry point; this CLI
-is for trying the tool against a workspace without opening one.
+The CLI is the customer entry point. It writes reports only on the local machine
+and uses GET-only workspace APIs unless LLM review is explicitly enabled.
 """
 
 from __future__ import annotations
@@ -21,12 +21,15 @@ def _parser() -> argparse.ArgumentParser:
         prog="dbr-assess",
         description="Read-only Databricks Runtime upgrade assessment for jobs.",
     )
-    parser.add_argument("--profile", help="Databricks CLI profile (default: DEFAULT or env vars)")
-    parser.add_argument("--target", default="17.3", help="target runtime, e.g. 17.3")
+    parser.add_argument("--profile", required=True, help="explicit Databricks CLI profile to read")
+    parser.add_argument("--target", default="16.4", help="target runtime (default: 16.4 LTS)")
     parser.add_argument("--job-id", type=int, action="append", default=[], help="repeatable")
     parser.add_argument("--name-contains", help="only jobs whose name contains this text")
-    parser.add_argument("--max-jobs", type=int, default=200)
-    parser.add_argument("--llm-endpoint", help="serving endpoint for the optional LLM review")
+    parser.add_argument("--max-jobs", type=int, default=200, help="maximum jobs to assess; 0 is unlimited")
+    parser.add_argument(
+        "--llm-endpoint",
+        help="opt in to endpoint invocations, serving charges, and endpoint logging for LLM review",
+    )
     parser.add_argument("--no-run-history", action="store_true", help="skip recent run states")
     parser.add_argument("--out", default="assessment-output", help="directory for the reports")
     return parser
@@ -34,7 +37,9 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
-    api = ApiClient.from_sdk(args.profile)
+    api = ApiClient.from_sdk(
+        args.profile, allow_endpoint_invocations=bool(args.llm_endpoint)
+    )
     config = AssessmentConfig(
         target=args.target,
         job_ids=args.job_id,

@@ -1,19 +1,10 @@
 import json
 
 import pytest
-from fakes import USER_HOME, FakeApi, FakeSpark, job, magic, notebook
+from fakes import USER_HOME, FakeApi, job, magic, notebook
 
 from dbr_assess.assess import AssessmentConfig, run_assessment
-from dbr_assess.report import (
-    FINDING_SCHEMA,
-    readiness_counts,
-    to_html,
-    to_json,
-    to_markdown,
-    write_local,
-    write_tables,
-    write_workspace,
-)
+from dbr_assess.report import readiness_counts, to_html, to_json, to_markdown, write_local
 
 MAIN = f"{USER_HOME}/etl/main"
 LLM_ANSWER = {"choices": [{"message": {"content": (
@@ -75,7 +66,7 @@ def _by_name(result):
 
 def test_assesses_jobs_end_to_end_with_rules_only():
     api = _workspace_api()
-    result = run_assessment(api, AssessmentConfig(), log=lambda _: None)
+    result = run_assessment(api, AssessmentConfig(target="17.3"), log=lambda _: None)
     jobs = _by_name(result)
     assert {name: job.readiness for name, job in jobs.items()} == {
         "nightly <etl>": "needs changes",
@@ -104,14 +95,14 @@ def test_assesses_jobs_end_to_end_with_rules_only():
 
 
 def test_findings_are_sorted_most_severe_first():
-    result = run_assessment(_workspace_api(), AssessmentConfig(job_ids=[1]), log=lambda _: None)
+    result = run_assessment(_workspace_api(), AssessmentConfig(target="17.3", job_ids=[1]), log=lambda _: None)
     ranks = [int(f.severity) for f in result.jobs[0].findings]
     assert ranks == sorted(ranks, reverse=True)
 
 
 def test_llm_review_adds_findings_after_the_rule_findings():
     api = _workspace_api(endpoints={"review-model": {"state": {"ready": "READY"}}}, responses=[LLM_ANSWER])
-    result = run_assessment(api, AssessmentConfig(job_ids=[1], llm_endpoint="review-model"), log=lambda _: None)
+    result = run_assessment(api, AssessmentConfig(target="17.3", job_ids=[1], llm_endpoint="review-model"), log=lambda _: None)
     [etl] = result.jobs
     llm = [f for f in etl.findings if f.origin == "llm"]
     assert [(f.title, f.location.cell, f.location.line) for f in llm] == [
@@ -127,7 +118,7 @@ def test_llm_review_adds_findings_after_the_rule_findings():
 
 def test_unavailable_llm_endpoint_falls_back_to_rules():
     messages = []
-    result = run_assessment(_workspace_api(), AssessmentConfig(job_ids=[1], llm_endpoint="missing"),
+    result = run_assessment(_workspace_api(), AssessmentConfig(target="17.3", job_ids=[1], llm_endpoint="missing"),
                             log=messages.append)
     assert result.llm_status.startswith("skipped: endpoint 'missing' is not available")
     assert result.jobs[0].findings and not result.jobs[0].llm_reviewed
@@ -142,7 +133,7 @@ def test_unreadable_job_ids_are_reported_as_errors():
 
 def test_reports_cover_every_job_and_escape_html(tmp_path):
     api = _workspace_api()
-    result = run_assessment(api, AssessmentConfig(), log=lambda _: None)
+    result = run_assessment(api, AssessmentConfig(target="17.3"), log=lambda _: None)
     markdown = to_markdown(result)
     assert "| blocked | 0 |" in markdown and "| needs changes | 1 |" in markdown
     assert "nightly &lt;etl&gt;" in markdown and "<etl>" not in markdown  # shows instead of vanishing
@@ -155,32 +146,7 @@ def test_reports_cover_every_job_and_escape_html(tmp_path):
 
     written = write_local(result, str(tmp_path))
     assert sorted(p.split("/")[-1] for p in written) == ["assessment.json", "report.html", "report.md"]
-    folder = write_workspace(api, result, f"{USER_HOME}/dbr-assess")
-    assert api.folders == [folder] and len(api.uploads) == 3
-
-
-def test_tables_get_rows_in_schema_column_order():
-    result = run_assessment(_workspace_api(), AssessmentConfig(job_ids=[1]), log=lambda _: None)
-    spark = FakeSpark()
-    tables = write_tables(spark, result, "dbr_assess", "dbfs:/tmp/dbr_assess")
-    assert tables == ["dbr_assess.runs", "dbr_assess.jobs", "dbr_assess.findings"]
-    assert spark.statements == [
-        "CREATE SCHEMA IF NOT EXISTS dbr_assess LOCATION 'dbfs:/tmp/dbr_assess'"
-    ]
-    findings = spark.saved["dbr_assess.findings"]
-    columns = [column.strip().split(" ")[0] for column in FINDING_SCHEMA.split(",")]
-    first = dict(zip(columns, findings.rows[0]))
-    assert first["job_id"] == 1 and first["severity"] in ("blocker", "high")
-    assert len(findings.rows) == len(result.findings) and findings.mode == "append"
-    assert "mergeSchema" not in findings.write.options  # never changes an existing table's schema
-
-
-def test_tables_are_not_written_into_a_schema_holding_other_tables():
-    result = run_assessment(_workspace_api(), AssessmentConfig(job_ids=[1]), log=lambda _: None)
-    spark = FakeSpark(tables={"ops.jobs": ["job_id", "owner", "sla_minutes"]})
-    with pytest.raises(ValueError, match="ops.jobs already exists"):
-        write_tables(spark, result, "ops")
-    assert spark.saved == {}  # refused before writing any of the three tables
+    assert api.folders == [] and api.uploads == {}
 
 
 def _one_job(*tasks, **workspace) -> FakeApi:
@@ -188,6 +154,7 @@ def _one_job(*tasks, **workspace) -> FakeApi:
 
 
 def _assess(api: FakeApi, **config):
+    config.setdefault("target", "17.3")
     return run_assessment(api, AssessmentConfig(include_run_history=False, **config), log=lambda _: None)
 
 
@@ -227,7 +194,7 @@ def test_an_unexpected_job_shape_is_reported_and_the_run_continues():
     result = _assess(api, job_ids=[1, 2])
     odd, jar = result.jobs
     assert odd.readiness == "not assessed" and odd.error.startswith("assessment failed (AttributeError")
-    assert jar.readiness == "blocked"
+    assert jar.readiness == "needs changes"
 
 
 def test_the_job_limit_is_stated_in_the_report():
@@ -236,3 +203,48 @@ def test_the_job_limit_is_stated_in_the_report():
     assert len(result.jobs) == 3 and result.errors == []
     assert "Only the first 3 jobs were assessed" in to_markdown(result)
     assert not _assess(api, max_jobs=4).notes
+
+
+def test_default_target_is_16_4_lts():
+    result = run_assessment(_workspace_api(), AssessmentConfig(job_ids=[1]), log=lambda _: None)
+    assert result.target.label == "16.4 LTS"
+    assert {finding.rule_id for finding in result.findings}.isdisjoint({"ANSI001", "PD001", "NP001"})
+
+
+def test_negative_job_limit_is_rejected():
+    with pytest.raises(ValueError, match="max_jobs"):
+        run_assessment(FakeApi(), AssessmentConfig(max_jobs=-1), log=lambda _: None)
+
+
+def test_unread_init_script_prevents_a_clean_readiness():
+    api = _one_job({
+        "task_key": "a", "new_cluster": {
+            "spark_version": "16.4.x-scala2.12",
+            "init_scripts": [{"s3": {"destination": "s3://example-bucket/init.sh"}}],
+        },
+        "notebook_task": {"notebook_path": f"{USER_HOME}/clean"},
+    }, **{f"{USER_HOME}/clean": ("NOTEBOOK", "PYTHON", notebook("print('ok')"))})
+    [assessment] = _assess(api).jobs
+    assert assessment.readiness == "not assessed"
+    assert any("init script is not analyzed" in gap for gap in assessment.gaps)
+
+
+def test_unknown_task_type_prevents_a_clean_readiness():
+    api = _one_job({
+        "task_key": "mystery", "new_cluster": {"spark_version": "16.4.x-scala2.12"},
+        "new_task_type": {},
+    })
+    [assessment] = _assess(api).jobs
+    assert assessment.readiness == "not assessed"
+    assert any("task type not recognized" in gap for gap in assessment.gaps)
+
+
+def test_binary_library_prevents_a_clean_readiness():
+    api = _one_job({
+        "task_key": "a", "new_cluster": {"spark_version": "16.4.x-scala2.12"},
+        "notebook_task": {"notebook_path": f"{USER_HOME}/clean"},
+        "libraries": [{"whl": "dbfs:/FileStore/example.whl"}],
+    }, **{f"{USER_HOME}/clean": ("NOTEBOOK", "PYTHON", notebook("print('ok')"))})
+    [assessment] = _assess(api, target="16.4").jobs
+    assert assessment.readiness == "not assessed"
+    assert any("binary library code is not analyzed" in gap for gap in assessment.gaps)

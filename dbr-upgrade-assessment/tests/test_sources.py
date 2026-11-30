@@ -129,3 +129,33 @@ def test_collector_reports_unreadable_sources_as_gaps():
     assert "not found" in collector.load("/Users/missing", "workspace", "notebook")
     assert "volume" in collector.load("/Volumes/c/s/v/x.py", "volume", "file")
     assert "cloud storage" in collector.load("s3://bucket/x.py", "cloud", "file")
+
+
+def test_dbfs_fallback_rejects_paths_that_escape_the_root(tmp_path):
+    root = tmp_path / "dbfs"
+    root.mkdir()
+    (tmp_path / "secret.py").write_text("do not read")
+    collector = SourceCollector(FakeApi(), local_dbfs_root=str(root))
+    loaded = collector.load("dbfs:/../secret.py", "dbfs", "file")
+    assert isinstance(loaded, str) and "can't contain '..'" in loaded
+
+
+def test_truncated_source_is_reported_as_a_coverage_gap():
+    path = f"{USER_HOME}/large.py"
+    collector = SourceCollector(FakeApi(workspace={path: ("FILE", None, "abcdefgh")}), max_bytes=4)
+    collected = collector.collect(path, "workspace", "file")
+    assert collected.files[0].text == "abcd" and collected.files[0].truncated
+    assert collected.gaps == [f"{path}: only the first 4 bytes were analyzed"]
+
+
+def test_references_beyond_the_depth_limit_are_reported_as_a_coverage_gap():
+    root = f"{USER_HOME}/chain"
+    workspace = {}
+    for index in range(4):
+        path = f"{root}/n{index}"
+        text = notebook(magic(f"%run ./n{index + 1}")) if index < 3 else notebook("print('done')")
+        workspace[path] = ("NOTEBOOK", "PYTHON", text)
+    collector = SourceCollector(FakeApi(workspace=workspace), max_depth=2)
+    collected = collector.collect(f"{root}/n0", "workspace", "notebook")
+    assert [source.path for source in collected.files] == [f"{root}/n0", f"{root}/n1", f"{root}/n2"]
+    assert collected.gaps == [f"{root}/n2: references beyond depth 2 were not analyzed"]

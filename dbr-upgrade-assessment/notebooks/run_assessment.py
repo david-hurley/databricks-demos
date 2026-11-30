@@ -2,10 +2,10 @@
 # MAGIC %md
 # MAGIC # Runtime upgrade assessment (read-only)
 # MAGIC
-# MAGIC Reads the jobs in this workspace and reports what is likely to break when they move to
-# MAGIC the target Databricks Runtime. Nothing is run and no job is changed: the notebook only
-# MAGIC lists and exports jobs, clusters and code, then writes its report to your workspace
-# MAGIC folder and, if you name one, to a schema in the Hive metastore.
+# MAGIC Reads jobs, clusters, and source code without changing them. The report is displayed below;
+# MAGIC this notebook never uploads reports or writes tables. Its API client permits only GET requests
+# MAGIC unless you explicitly opt into LLM review. Running the notebook consumes the attached cluster
+# MAGIC and produces normal platform audit records.
 # MAGIC
 # MAGIC Runs on Databricks Runtime 13.3 LTS or later, on any access mode that can run Python.
 # MAGIC
@@ -14,22 +14,16 @@
 # MAGIC | `target_dbr` | Runtime to assess against, e.g. `17.3` |
 # MAGIC | `job_ids` | Comma-separated job IDs; empty assesses every job you can see |
 # MAGIC | `name_contains` | Only jobs whose name contains this text |
-# MAGIC | `max_jobs` | Upper limit when assessing every job |
-# MAGIC | `llm_endpoint` | Optional serving endpoint for an LLM code review; empty means rules only |
-# MAGIC | `output_schema` | Optional schema for the result tables, e.g. `dbr_assess`; empty (the default) writes no tables |
-# MAGIC | `schema_location` | Optional storage location for that schema |
-# MAGIC | `output_folder` | Workspace folder for the reports; empty means `/Users/<you>/dbr-assess` |
+# MAGIC | `max_jobs` | Upper limit when assessing every job; `0` means unlimited |
+# MAGIC | `llm_endpoint` | Optional endpoint for LLM review; empty means GET-only, rules-only analysis |
 
 # COMMAND ----------
 
-dbutils.widgets.text("target_dbr", "17.3")
+dbutils.widgets.text("target_dbr", "16.4")
 dbutils.widgets.text("job_ids", "")
 dbutils.widgets.text("name_contains", "")
 dbutils.widgets.text("max_jobs", "200")
 dbutils.widgets.text("llm_endpoint", "")
-dbutils.widgets.text("output_schema", "")
-dbutils.widgets.text("schema_location", "")
-dbutils.widgets.text("output_folder", "")
 
 # COMMAND ----------
 
@@ -48,7 +42,7 @@ sys.path.insert(0, os.path.join(project_root, "src"))
 from dbr_assess.api import ApiClient
 from dbr_assess.assess import AssessmentConfig, run_assessment
 from dbr_assess.baseline import capture_baseline
-from dbr_assess.report import to_html, write_tables, write_workspace
+from dbr_assess.report import to_html
 
 # COMMAND ----------
 
@@ -56,31 +50,16 @@ def widget(name):
     return dbutils.widgets.get(name).strip()
 
 config = AssessmentConfig(
-    target=widget("target_dbr") or "17.3",
+    target=widget("target_dbr") or "16.4",
     job_ids=[int(part) for part in widget("job_ids").replace(" ", "").split(",") if part],
     name_contains=widget("name_contains") or None,
     max_jobs=int(widget("max_jobs") or 200),
     llm_endpoint=widget("llm_endpoint") or None,
 )
-api = ApiClient.from_notebook(dbutils)
+api = ApiClient.from_notebook(
+    dbutils, allow_endpoint_invocations=bool(config.llm_endpoint)
+)
 result = run_assessment(api, config, baseline=capture_baseline(spark))
-
-# COMMAND ----------
-
-output_folder = widget("output_folder") or f"/Users/{api.current_user()}/dbr-assess"
-report_folder = write_workspace(api, result, output_folder)
-print(f"Reports: /Workspace{report_folder}")
-
-table_rows = {}
-if widget("output_schema"):
-    tables = write_tables(
-        spark, result, widget("output_schema"), widget("schema_location") or None
-    )
-    # Read this run's rows back, to confirm the tables are usable from this cluster.
-    table_rows = {
-        table: spark.table(table).where(f"run_id = '{result.run_id}'").count() for table in tables
-    }
-    print("Tables: " + ", ".join(f"{table} ({rows} rows)" for table, rows in table_rows.items()))
 
 for note in result.notes:
     print(f"note: {note}")
@@ -93,14 +72,16 @@ displayHTML(to_html(result))
 
 # COMMAND ----------
 
-# Summary for jobs and scripts that run this notebook (dbutils.notebook.run, runs/get-output).
+# Job IDs keep this machine-readable summary unique when jobs share a name.
 import json
 
 dbutils.notebook.exit(json.dumps({
     "run_id": result.run_id,
-    "report_folder": report_folder,
+    "target": result.target.label,
     "jobs": len(result.jobs),
-    "readiness": {job.job.name: job.readiness for job in result.jobs},
-    "table_rows": table_rows,
+    "readiness": {str(job.job.job_id): job.readiness for job in result.jobs},
+    "llm_status": result.llm_status,
+    "baseline": result.baseline,
+    "notes": result.notes,
     "errors": result.errors,
 }))

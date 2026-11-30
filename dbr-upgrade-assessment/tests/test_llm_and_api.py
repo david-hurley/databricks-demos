@@ -109,16 +109,58 @@ def test_endpoints_that_forward_to_an_external_provider_are_refused():
     assert LlmReviewer(api, "starting").check_available() == "endpoint 'starting' is NOT_READY"
 
 
+def test_legacy_external_model_configuration_is_refused():
+    endpoint = {"state": {"ready": "READY"}, "config": {"served_models": [
+        {"name": "gpt", "external_model": {"provider": "openai", "name": "gpt-4o"}},
+    ]}}
+    api = FakeApi(endpoints={"external": endpoint})
+    assert "external model provider" in LlmReviewer(api, "external").check_available()
+
+
 def test_client_refuses_writes_before_they_reach_the_workspace(monkeypatch):
     monkeypatch.setenv("no_proxy", "*")
     with serve(FakeApi()) as workspace:
         client = ApiClient.from_token(workspace.url, "token", sleep=lambda _: None)
-        for path in ("/api/2.1/jobs/delete", "/api/2.1/jobs/runs/submit", "/api/2.0/workspace/delete",
-                     "/serving-endpoints/../api/2.1/jobs/delete/invocations"):
+        for path in (
+            "/api/2.1/jobs/delete", "/api/2.1/jobs/runs/submit",
+            "/api/2.0/workspace/delete", "/api/2.0/workspace/mkdirs",
+            "/api/2.0/workspace/import", "/serving-endpoints/model/invocations",
+            "/serving-endpoints/../api/2.1/jobs/delete/invocations",
+        ):
             with pytest.raises(PermissionError, match="read-only"):
                 client.post(path, {"job_id": 1})
-        client.mkdirs("/Users/someone@example.com/dbr-assess/run")  # the report folder is allowed
-    assert workspace.writes == [("POST", "/api/2.0/workspace/mkdirs")]
+    assert workspace.writes == []
+
+
+def test_endpoint_invocations_require_explicit_opt_in(monkeypatch):
+    calls = []
+
+    def fake_urlopen(request, timeout):
+        calls.append(request.full_url)
+        return _Response(b'{"choices": []}')
+
+    monkeypatch.setattr(api_module.urllib.request, "urlopen", fake_urlopen)
+    client = ApiClient.from_token(
+        "example.com", "token", allow_endpoint_invocations=True, sleep=lambda _: None
+    )
+    assert client.query_endpoint("model", {"messages": []}) == {"choices": []}
+    assert len(calls) == 1
+
+
+def test_endpoint_invocations_are_not_retried(monkeypatch):
+    calls = []
+
+    def fake_urlopen(request, timeout):
+        calls.append(request.full_url)
+        raise _http_error(503, {})
+
+    monkeypatch.setattr(api_module.urllib.request, "urlopen", fake_urlopen)
+    client = ApiClient.from_token(
+        "example.com", "token", retries=3, allow_endpoint_invocations=True, sleep=lambda _: None
+    )
+    with pytest.raises(ApiError) as raised:
+        client.query_endpoint("model", {"messages": []})
+    assert raised.value.status == 503 and len(calls) == 1
 
 
 def test_client_retries_a_response_that_times_out_then_raises_an_api_error(monkeypatch):

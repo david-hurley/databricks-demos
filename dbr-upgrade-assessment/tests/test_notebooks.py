@@ -1,8 +1,4 @@
-"""Both notebooks, run end to end against a local fake workspace over real HTTP.
-
-These check what a customer run would do to their workspace: every request is
-recorded, so the tests can assert the only writes are the tool's own reports.
-"""
+"""Both notebooks run against a fake workspace and must issue only GETs by default."""
 
 import json
 import sys
@@ -94,25 +90,34 @@ def _estate() -> FakeApi:
     )
 
 
-def test_assessment_notebook_writes_only_its_report_files():
+def test_assessment_notebook_makes_no_workspace_mutations():
     api, spark = _estate(), FakeSpark()
     with serve(api) as workspace:
         summary, shown = run_notebook("run_assessment", workspace.url, spark)
 
-    assert summary["readiness"] == {"nightly etl": "needs changes", "clean job": "no issues found"}
-    assert summary["errors"] == [] and summary["table_rows"] == {}
-    # Read-only apart from the reports: one new folder and three files in it, under the user's folder.
-    folder = summary["report_folder"]
-    assert folder.startswith(f"{TOOL_FOLDER}/")
-    assert workspace.writes == [("POST", "/api/2.0/workspace/mkdirs")] + [("POST", "/api/2.0/workspace/import")] * 3
-    assert sorted(api.uploads) == [f"{folder}/{name}" for name in ("assessment.json", "report.html", "report.md")]
-    assert spark.statements == [] and spark.saved == {}  # no tables unless output_schema is set
-    # The DBFS file under /dbfs/ was read through the DBFS API path, and its finding reported.
+    assert summary["readiness"] == {"1": "needs changes", "2": "no issues found"}
+    assert summary["errors"] == [] and summary["llm_status"] == "disabled"
+    assert summary["target"] == "16.4 LTS"
+    assert workspace.writes == []
+    assert api.uploads == {} and api.folders == []
+    assert spark.statements == [] and spark.saved == {}
     dbfs_reads = [args["path"] for method, path, args in workspace.calls if path == "/api/2.0/dbfs/read"]
     assert dbfs_reads == ["/FileStore/etl/score.py"]
-    assessment = json.loads(api.uploads[f"{folder}/assessment.json"])
-    assert {"PD001", "PIN002", "PY001"} <= {finding["rule_id"] for finding in assessment["findings"]}
     assert "nightly etl" in shown[0]
+
+
+def test_notebook_summary_distinguishes_jobs_with_the_same_name():
+    api = _estate()
+    api.jobs[3] = job(3, "clean job", [
+        {"task_key": "a", "new_cluster": {"spark_version": "16.4.x-scala2.12"},
+         "notebook_task": {"notebook_path": f"{USER_HOME}/clean"}},
+    ])
+    with serve(api) as workspace:
+        summary, _ = run_notebook("run_assessment", workspace.url, FakeSpark())
+    assert summary["readiness"] == {
+        "1": "needs changes", "2": "no issues found", "3": "no issues found",
+    }
+    assert summary["jobs"] == 3
 
 
 def test_assessment_notebook_never_sends_code_to_an_external_model():
@@ -120,11 +125,11 @@ def test_assessment_notebook_never_sends_code_to_an_external_model():
     with serve(api) as workspace:
         summary, _ = run_notebook("run_assessment", workspace.url, FakeSpark(), llm_endpoint="external-gpt")
     assert not api.queries
-    assessment = json.loads(api.uploads[f"{summary['report_folder']}/assessment.json"])
-    assert "external model provider (openai)" in assessment["run"]["llm_status"]
+    assert workspace.writes == []
+    assert "external model provider (openai)" in summary["llm_status"]
 
 
-def test_preflight_is_ready_and_removes_its_check_file():
+def test_preflight_is_ready_without_writes():
     api = _estate()
     spark = FakeSpark(conf={"spark.databricks.clusterUsageTags.clusterId": "shared"})
     with serve(api) as workspace:
@@ -135,16 +140,10 @@ def test_preflight_is_ready_and_removes_its_check_file():
         "Runtime": "PASS", "Access mode": "INFO", "Sign-in from the notebook": "PASS",
         "Import the package": "PASS", "List jobs": "PASS", "Parse your jobs": "PASS",
         "Export a notebook": "PASS", "Read from DBFS": "PASS", "Read an all-purpose cluster": "PASS",
-        "LLM endpoint": "WARN", "Write the report folder": "PASS", "Write result tables": "SKIP",
+        "LLM endpoint": "WARN",
     }
     assert summary["ready"] and "Ready to run the assessment. First read What to do for: LLM endpoint" in shown[0]
     assert "What it checks" in shown[0] and "fix this before running the assessment" in shown[0]
-    # Its only writes: a check file in the user's folder, deleted again.
-    check_file = f"{TOOL_FOLDER}/preflight/write_check.txt"
-    writes = [(path, body.get("path")) for method, path, body in workspace.calls if method != "GET"]
-    assert writes == [
-        ("/api/2.0/workspace/mkdirs", f"{TOOL_FOLDER}/preflight"),
-        ("/api/2.0/workspace/import", check_file),
-        ("/api/2.0/workspace/delete", check_file),
-    ]
-    assert api.uploads == {} and spark.statements == []
+    assert workspace.writes == []
+    assert api.uploads == {} and api.folders == []
+    assert spark.statements == [] and spark.saved == {}
