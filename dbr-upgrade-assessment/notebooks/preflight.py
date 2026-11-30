@@ -289,21 +289,67 @@ run_check("Write result tables", check_tables,
 
 # COMMAND ----------
 
-colors = {"PASS": "#067647", "WARN": "#b54708", "FAIL": "#b42318", "SKIP": "#667085", "INFO": "#475467"}
 import html
 
+# What each check makes sure of, in plain terms. Every recorded check needs an entry.
+WHAT_IT_CHECKS = {
+    "Runtime": "This cluster can run the tool: DBR 13.3 LTS or later (Python 3.10+). This is the cluster "
+               "you run the tool on, not the runtime your jobs use.",
+    "Access mode": "This cluster's access mode, for the record. Any mode that runs Python works.",
+    "Sign-in from the notebook": "The tool can call the workspace API as you, using the notebook's own "
+                                 "sign-in. There's no token to create.",
+    "Import the package": "The tool's code loads from the folder you imported it into.",
+    "List jobs": "Which jobs you can see. The assessment covers only these, so run it as a workspace admin "
+                 "to cover every job.",
+    "Parse your jobs": "The tool reads the settings of a sample of your real jobs (tasks, clusters, "
+                       "runtimes) without errors. It only reads them.",
+    "Export a notebook": "The tool can read the code your jobs run. Code you can't read is listed as "
+                         "not analyzed.",
+    "Read from DBFS": "The tool can read code and init scripts kept on DBFS or mounts.",
+    "Read an all-purpose cluster": "The tool can read the runtime and libraries of the all-purpose clusters "
+                                   "your jobs use. Otherwise those tasks are assessed as an unknown runtime.",
+    "LLM endpoint": "Optional: the serving endpoint for the LLM code review is ready and keeps code in the "
+                    "workspace. Without one, the assessment uses its rules only.",
+    "Write the report folder": "The tool can save its reports in your workspace folder. It writes one "
+                               "small file there and deletes it.",
+    "Write result tables": "Optional: the tool can save results as Delta tables in the schema you name. "
+                           "It writes a one-row table, reads it back and drops it.",
+}
+STATUS_MEANING = {
+    "PASS": "works",
+    "WARN": "works, but the assessment will miss something: read What to do",
+    "FAIL": "fix this before running the assessment",
+    "SKIP": "not needed for this setup",
+    "INFO": "for the record, nothing to do",
+}
+colors = {"PASS": "#067647", "WARN": "#b54708", "FAIL": "#b42318", "SKIP": "#667085", "INFO": "#475467"}
+
+
+def tag(status):
+    return f"<span style='color:#fff;background:{colors[status]};padding:1px 6px;border-radius:3px'>{status}</span>"
+
+
 rows = "".join(
-    f"<tr><td>{html.escape(r['check'])}</td>"
-    f"<td style='color:#fff;background:{colors[r['status']]}'>{r['status']}</td>"
+    f"<tr><td><b>{html.escape(r['check'])}</b></td><td>{tag(r['status'])}</td>"
+    f"<td>{html.escape(WHAT_IT_CHECKS[r['check']])}</td>"
     f"<td>{html.escape(r['detail'])}</td><td>{html.escape(r['advice'])}</td></tr>"
     for r in results
 )
 failed = [r["check"] for r in results if r["status"] == "FAIL"]
-verdict = "Ready to run the assessment." if not failed else "Fix these before running: " + ", ".join(failed)
+warned = [r["check"] for r in results if r["status"] == "WARN"]
+if failed:
+    verdict = "Fix these, then run this preflight again: " + ", ".join(failed)
+elif warned:
+    verdict = "Ready to run the assessment. First read What to do for: " + ", ".join(warned)
+else:
+    verdict = "Ready to run the assessment."
+legend = "<br>".join(f"{tag(status)} {html.escape(meaning)}" for status, meaning in STATUS_MEANING.items())
 displayHTML(
     "<div style='font-family:sans-serif;font-size:13px'><h3>Preflight</h3>"
-    f"<p><b>{verdict}</b></p><table border='1' cellpadding='4' style='border-collapse:collapse'>"
-    f"<tr><th>Check</th><th>Status</th><th>Detail</th><th>Advice</th></tr>{rows}</table></div>"
+    f"<p style='font-size:15px'><b>{html.escape(verdict)}</b></p><p>{legend}</p>"
+    "<table border='1' cellpadding='4' style='border-collapse:collapse'>"
+    "<tr><th>Check</th><th>Status</th><th>What it checks</th><th>Result</th><th>What to do</th></tr>"
+    f"{rows}</table></div>"
 )
 
 # COMMAND ----------

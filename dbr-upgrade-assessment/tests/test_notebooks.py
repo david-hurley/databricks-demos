@@ -137,7 +137,8 @@ def test_preflight_is_ready_and_removes_its_check_file():
         "Export a notebook": "PASS", "Read from DBFS": "PASS", "Read an all-purpose cluster": "PASS",
         "LLM endpoint": "WARN", "Write the report folder": "PASS", "Write result tables": "SKIP",
     }
-    assert summary["ready"] and "Ready to run the assessment." in shown[0]
+    assert summary["ready"] and "Ready to run the assessment. First read What to do for: LLM endpoint" in shown[0]
+    assert "What it checks" in shown[0] and "fix this before running the assessment" in shown[0]
     # Its only writes: a check file in the user's folder, deleted again.
     check_file = f"{TOOL_FOLDER}/preflight/write_check.txt"
     writes = [(path, body.get("path")) for method, path, body in workspace.calls if method != "GET"]
