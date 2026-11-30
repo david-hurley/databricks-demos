@@ -12,6 +12,8 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from dbr_assess.api import workspace_api_path
+
 from .estate import JobSpec
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -127,7 +129,7 @@ def check(
         for finding in findings[spec.name]:
             path = finding.get("path")
             if path:
-                path = workspace_to_fixture.get(_strip_workspace(path), path)
+                path = workspace_to_fixture.get(workspace_api_path(path), path)
                 actual[(finding["rule_id"], path, finding.get("cell"), finding.get("line"))] += 1
             else:
                 actual[(finding["rule_id"], None, None, None)] += 1
@@ -144,10 +146,6 @@ def check(
             result.status = "fail"
         results.append(result)
     return results
-
-
-def _strip_workspace(path: str) -> str:
-    return path[len("/Workspace"):] if path.startswith("/Workspace/") else path
 
 
 def _label(key: tuple) -> str:

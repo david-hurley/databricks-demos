@@ -1,6 +1,7 @@
 import pytest
 from fakes import magic, notebook
 
+from dbr_assess.assess import pin_findings
 from dbr_assess.inventory import Compute, Task, TaskSource
 from dbr_assess.requirements import parse_requirement
 from dbr_assess.rules import (
@@ -99,6 +100,22 @@ def test_scala_rules_apply_only_to_scala_cells():
 def test_dataframe_append_uses_the_variable_name():
     code = "import pandas as pd\nsales_df = sales_df.append(more)\nresults.append(1)\n"
     assert rule_ids(python_file(code)) == ["PD002"]
+    # Lists collected for pd.concat, the recommended replacement, are not DataFrames.
+    lists = "import pandas as pd\ndfs.append(df)\nframes.append(df)\ndf_list.append(df)\nall_series.append(s)\n"
+    assert [f.location.line for f in check_source(python_file(lists), FROM_13)] == [5]
+
+
+def test_spark_weekofyear_function_is_not_the_removed_pandas_attribute():
+    code = "import pandas as pd\ndf.withColumn('w', F.weekofyear('day'))\nweeks = pdf.index.weekofyear\n"
+    assert [(f.rule_id, f.location.line) for f in check_source(python_file(code), FROM_13)] == [("PD008", 3)]
+
+
+def test_pip_pins_are_found_in_notebooks_of_any_language():
+    source = SourceFile("/Users/someone@example.com/report", "sql", "notebook", notebook(
+        magic("%pip install pandas==1.5.3", "sql"), "SELECT 1",
+        magic("%md\nPin it like this:\n%pip install numpy==1.0", "sql"), language="sql",
+    ))
+    assert [f.snippet for f in pin_findings(source, FROM_13)] == ["pandas==1.5.3"]
 
 
 def test_auto_loader_rule_is_skipped_when_listing_mode_is_set():

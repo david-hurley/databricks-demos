@@ -1,13 +1,16 @@
 """Dependency-free client for the Databricks REST APIs the assessment uses.
 
-Every call is a read or an export, except the optional report upload into the
-caller's own workspace folder (``mkdirs`` / ``import_file``).
+Every call is a read or an export, except the report upload into the caller's
+own workspace folder (``mkdirs`` / ``import_file``) and the optional LLM query.
+The client refuses any other write unless it is built with ``allow_writes=True``.
 """
 
 from __future__ import annotations
 
 import base64
+import http.client
 import json
+import posixpath
 import time
 import urllib.error
 import urllib.parse
@@ -18,6 +21,7 @@ from . import __version__
 
 _RETRY_STATUSES = {429, 500, 502, 503, 504}
 _DBFS_CHUNK = 1_000_000  # the DBFS read API returns at most 1 MB per call
+_ALLOWED_WRITES = ("/api/2.0/workspace/mkdirs", "/api/2.0/workspace/import")
 
 
 class ApiError(Exception):
@@ -60,6 +64,7 @@ class ApiClient:
         timeout: float = 60.0,
         retries: int = 3,
         sleep: Callable[[float], None] = time.sleep,
+        allow_writes: bool = False,
     ):
         if not host:
             raise ValueError("a workspace host is required")
@@ -69,6 +74,7 @@ class ApiClient:
         self._timeout = timeout
         self._retries = retries
         self._sleep = sleep
+        self._allow_writes = allow_writes
 
     @classmethod
     def from_token(cls, host: str, token: str, **kwargs) -> "ApiClient":
@@ -110,6 +116,8 @@ class ApiClient:
         body: dict | None = None,
         timeout: float | None = None,
     ) -> dict:
+        if method != "GET" and not self._allow_writes and not _is_allowed_write(path):
+            raise PermissionError(f"dbr-assess is read-only: refusing {method} {path}")
         url = self.host + path
         if params:
             query = {
@@ -127,18 +135,23 @@ class ApiClient:
             try:
                 with urllib.request.urlopen(request, timeout=timeout or self._timeout) as response:
                     payload = response.read()
-                return json.loads(payload) if payload else {}
             except urllib.error.HTTPError as error:
                 raw = error.read().decode("utf-8", "replace")
                 if error.code in _RETRY_STATUSES and attempt < self._retries:
                     self._sleep(2 ** attempt)
                     continue
                 raise _api_error(error.code, raw, path) from None
-            except urllib.error.URLError as error:
+            # URLError, read timeouts and dropped connections are all OSError or HTTPException.
+            except (OSError, http.client.HTTPException) as error:
                 if attempt < self._retries:
                     self._sleep(2 ** attempt)
                     continue
-                raise ApiError(0, "CONNECTION_ERROR", str(error.reason), path) from None
+                reason = getattr(error, "reason", None) or error
+                raise ApiError(0, "CONNECTION_ERROR", f"{type(error).__name__}: {reason}", path) from None
+            try:
+                return json.loads(payload) if payload else {}
+            except ValueError:
+                raise ApiError(200, "INVALID_RESPONSE", f"not JSON: {payload[:200]!r}", path) from None
         raise AssertionError("unreachable")
 
     # -- jobs and compute ----------------------------------------------------
@@ -207,11 +220,11 @@ class ApiClient:
     # -- model serving -------------------------------------------------------
 
     def get_serving_endpoint(self, name: str) -> dict:
-        return self.get(f"/api/2.0/serving-endpoints/{urllib.parse.quote(name)}")
+        return self.get(f"/api/2.0/serving-endpoints/{urllib.parse.quote(name, safe='')}")
 
     def query_endpoint(self, name: str, payload: dict, timeout: float = 300.0) -> dict:
         return self.post(
-            f"/serving-endpoints/{urllib.parse.quote(name)}/invocations", payload, timeout=timeout
+            f"/serving-endpoints/{urllib.parse.quote(name, safe='')}/invocations", payload, timeout=timeout
         )
 
     # -- report output -------------------------------------------------------
@@ -232,6 +245,14 @@ class ApiClient:
                 "overwrite": True,
             },
         )
+
+
+def _is_allowed_write(path: str) -> bool:
+    if posixpath.normpath(path) != path:  # no "..", which a server could resolve elsewhere
+        return False
+    if path in _ALLOWED_WRITES:
+        return True
+    return path.startswith("/serving-endpoints/") and path.endswith("/invocations")
 
 
 def _query_value(value):

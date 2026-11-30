@@ -1,6 +1,7 @@
 """Optional LLM review of a job's code through a model serving endpoint.
 
-The code is sent only to the named serving endpoint in the same workspace.
+The code is sent only to the named serving endpoint in the same workspace;
+endpoints that forward requests to an external model provider are refused.
 """
 
 from __future__ import annotations
@@ -55,6 +56,17 @@ class LlmReviewer:
         ready = (endpoint.get("state") or {}).get("ready")
         if ready and ready != "READY":
             return f"endpoint '{self.endpoint}' is {ready}"
+        served = (endpoint.get("config") or {}).get("served_entities") or []
+        providers = [
+            str(entity["external_model"].get("provider") or "unknown")
+            for entity in served
+            if isinstance(entity, dict) and isinstance(entity.get("external_model"), dict)
+        ]
+        if providers:
+            return (
+                f"endpoint '{self.endpoint}' forwards requests to an external model provider "
+                f"({', '.join(providers)}), so job code would leave the workspace"
+            )
         return None
 
     def review(
@@ -169,7 +181,7 @@ def parse_findings(text: str) -> list[Finding]:
             confidence=_confidence(item.get("confidence")),
             origin="llm",
             location=Location(
-                path=item.get("file") or None,
+                path=str(item.get("file") or "") or None,
                 cell=_int_or_none(item.get("cell")),
                 line=_int_or_none(item.get("line")),
             ),

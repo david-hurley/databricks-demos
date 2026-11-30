@@ -47,6 +47,12 @@ class RecordingApi:
     def list_jobs(self):
         yield from list(self.jobs)
 
+    def get_job(self, job_id):
+        for job in self.jobs:
+            if job["job_id"] == job_id:
+                return job
+        raise ApiError(404, "RESOURCE_DOES_NOT_EXIST", f"job {job_id} does not exist", "/api/2.1/jobs/get")
+
 
 @pytest.fixture
 def state_dir(tmp_path, monkeypatch):
@@ -88,3 +94,14 @@ def test_teardown_refuses_an_unexpected_folder(state_dir):
     (state_dir / "test.json").write_text(json.dumps({"root": f"/Users/{USER}/projects", "jobs": {}}))
     with pytest.raises(SystemExit):
         harness.teardown(RecordingApi(), argparse.Namespace(profile="test"))
+
+
+def test_teardown_keeps_jobs_it_did_not_seed(state_dir):
+    # A state file from another workspace can name IDs that belong to someone else's jobs here.
+    api = RecordingApi()
+    someone_elses = {"job_id": 7, "creator_user_name": USER, "settings": {"name": "nightly etl", "tags": {}}}
+    api.jobs.append(someone_elses)
+    root = f"/Users/{USER}/dbr-assess-validation"
+    (state_dir / "test.json").write_text(json.dumps({"root": root, "jobs": {"ingest_sales": 7}}))
+    harness.teardown(api, argparse.Namespace(profile="test"))
+    assert api.jobs == [someone_elses]

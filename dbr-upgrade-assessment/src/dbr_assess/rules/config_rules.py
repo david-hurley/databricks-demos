@@ -10,7 +10,18 @@ from typing import Callable
 from ..inventory import CLUSTER_KINDS, Compute, Task
 from ..requirements import Requirement, parse_requirement
 from ..runtimes import Transition
-from .code_rules import DBR_173_NOTES, NUMPY_2, PYSPARK_GUIDE, PYTHON_312, SCALA_213, SQL_GUIDE
+from .code_rules import (
+    DBR_173_NOTES,
+    NUMPY_2,
+    PYSPARK_GUIDE,
+    PYTHON_312,
+    SCALA_213,
+    SQL_GUIDE,
+    _numpy2,
+    _python312,
+    _scala213,
+    _spark4,
+)
 from .model import Finding, Location, Severity
 
 INIT_SCRIPTS_DOC = "https://docs.databricks.com/aws/en/init-scripts/"
@@ -29,22 +40,6 @@ _LEGACY_ACCESS_MODES = {
     "LEGACY_PASSTHROUGH", "LEGACY_TABLE_ACL", "LEGACY_SINGLE_USER", "LEGACY_SINGLE_USER_STANDARD",
 }
 _WAREHOUSE_TASKS = {"sql_query", "sql_dashboard", "sql_alert", "sql"}
-
-
-def _spark4(t: Transition) -> bool:
-    return t.crosses("spark", "4.0")
-
-
-def _scala213(t: Transition) -> bool:
-    return t.crosses("scala", "2.13")
-
-
-def _python312(t: Transition) -> bool:
-    return t.crosses("python", "3.12")
-
-
-def _numpy2(t: Transition) -> bool:
-    return t.crosses("numpy", "2.0")
 
 
 def _jvm_change(t: Transition) -> bool:

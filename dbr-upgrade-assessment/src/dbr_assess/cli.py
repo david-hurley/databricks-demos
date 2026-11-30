@@ -48,6 +48,8 @@ def main(argv: list[str] | None = None) -> int:
         print(path)
     summary = ", ".join(f"{count} {state}" for state, count in readiness_counts(result).items() if count)
     print(f"{len(result.jobs)} job(s): {summary or 'none'}", file=sys.stderr)
+    for note in result.notes:
+        print(f"note: {note}", file=sys.stderr)
     for error in result.errors:
         print(f"error: {error}", file=sys.stderr)
     return 1 if result.errors else 0

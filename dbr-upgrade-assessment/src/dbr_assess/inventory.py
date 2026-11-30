@@ -118,16 +118,7 @@ class InventoryBuilder:
         self._run_history_limit = run_history_limit
         self._clusters: dict[str, Compute] = {}
 
-    def select_jobs(
-        self,
-        job_ids: list[int] | None = None,
-        name_contains: str | None = None,
-        max_jobs: int | None = None,
-    ) -> Iterator[dict]:
-        if job_ids:
-            for job_id in job_ids:
-                yield self._api.get_job(job_id)
-            return
+    def select_jobs(self, name_contains: str | None = None, max_jobs: int | None = None) -> Iterator[dict]:
         needle = (name_contains or "").lower()
         count = 0
         for raw in self._api.list_jobs():

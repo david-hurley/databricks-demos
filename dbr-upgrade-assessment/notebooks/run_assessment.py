@@ -16,7 +16,7 @@
 # MAGIC | `name_contains` | Only jobs whose name contains this text |
 # MAGIC | `max_jobs` | Upper limit when assessing every job |
 # MAGIC | `llm_endpoint` | Optional serving endpoint for an LLM code review; empty means rules only |
-# MAGIC | `output_schema` | Schema for the result tables, e.g. `dbr_assess`; empty skips the tables |
+# MAGIC | `output_schema` | Optional schema for the result tables, e.g. `dbr_assess`; empty (the default) writes no tables |
 # MAGIC | `schema_location` | Optional storage location for that schema |
 # MAGIC | `output_folder` | Workspace folder for the reports; empty means `/Users/<you>/dbr-assess` |
 
@@ -27,7 +27,7 @@ dbutils.widgets.text("job_ids", "")
 dbutils.widgets.text("name_contains", "")
 dbutils.widgets.text("max_jobs", "200")
 dbutils.widgets.text("llm_endpoint", "")
-dbutils.widgets.text("output_schema", "dbr_assess")
+dbutils.widgets.text("output_schema", "")
 dbutils.widgets.text("schema_location", "")
 dbutils.widgets.text("output_folder", "")
 
@@ -82,6 +82,8 @@ if widget("output_schema"):
     }
     print("Tables: " + ", ".join(f"{table} ({rows} rows)" for table, rows in table_rows.items()))
 
+for note in result.notes:
+    print(f"note: {note}")
 for error in result.errors:
     print(f"error: {error}")
 

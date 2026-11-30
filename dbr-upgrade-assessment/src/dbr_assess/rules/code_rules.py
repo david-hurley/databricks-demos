@@ -267,7 +267,9 @@ CODE_RULES: tuple[CodeRule, ...] = (
     ),
     CodeRule(
         "PD002", "pandas-2", "DataFrame.append / Series.append were removed", Severity.HIGH,
-        PY, _rx(r"(?i)\b\w*(?:df|frame|series|pdf|_pd)\w*\.append\s*\("), _pandas2,
+        # Plural and *list names (dfs, frames, df_list) are lists collected for pd.concat.
+        PY, _rx(r"(?i)\b(?!\w*(?:list|[^e]s|[^i]es)\.append)\w*(?:df|frame|series|pdf|_pd)\w*\.append\s*\("),
+        _pandas2,
         "DataFrame.append and Series.append were removed in pandas 2.0 (and in the pandas API "
         "on Spark). This match is based on the variable name, so check it's a DataFrame.",
         "Use pd.concat([...]) (or ps.concat for pandas on Spark).", PANDAS_2, "low",
@@ -315,7 +317,7 @@ CODE_RULES: tuple[CodeRule, ...] = (
         _rx(
             r"\.(?:get_dtype_counts|is_mixed|to_native_types|union_many|to_perioddelta)\s*\("
             r"|\.is_monotonic\b(?!_)|\.is_all_dates\b|\.asi8\b|\.dt\.(?:week|weekofyear)\b"
-            r"|\.weekofyear\b|(?<!\.spark)\.to_spark_io\s*\("
+            r"|\.weekofyear\b(?!\s*\()|(?<!\.spark)\.to_spark_io\s*\("  # F.weekofyear() is fine
         ),
         _pandas2,
         "This method or attribute was removed in pandas 2.0 and the pandas API on Spark 4.0 "

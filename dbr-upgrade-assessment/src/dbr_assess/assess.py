@@ -24,7 +24,7 @@ from .rules import (
     init_script_destination,
 )
 from .runtimes import RuntimeFacts, Transition, facts_for, facts_for_key, parse_target
-from .sources import SourceCollector, SourceFile, origin_of
+from .sources import ANALYZED_LANGUAGES, SourceCollector, SourceFile, origin_of
 
 READINESS_ORDER = ("blocked", "needs changes", "review", "no issues found", "not assessed")
 
@@ -46,6 +46,7 @@ class JobAssessment:
     findings: list[Finding] = field(default_factory=list)
     analyzed_sources: list[str] = field(default_factory=list)
     gaps: list[str] = field(default_factory=list)
+    cluster_tasks: int = 0  # tasks on classic compute, the ones a runtime upgrade affects
     assessed_tasks: int = 0
     error: str | None = None
     llm_reviewed: bool = False
@@ -63,7 +64,9 @@ class JobAssessment:
             return "not assessed"
         worst = max((finding.severity for finding in self.findings), default=None)
         if worst is None or worst == Severity.INFO:
-            return "no issues found" if self.assessed_tasks else "not assessed"
+            # Unread code can't count as clean: every cluster task must have been read.
+            complete = self.assessed_tasks and self.assessed_tasks >= self.cluster_tasks
+            return "no issues found" if complete else "not assessed"
         if worst == Severity.BLOCKER:
             return "blocked"
         if worst == Severity.HIGH:
@@ -81,6 +84,7 @@ class AssessmentResult:
     jobs: list[JobAssessment] = field(default_factory=list)
     llm_status: str = "disabled"
     errors: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
     finished_at: datetime | None = None
 
     @property
@@ -115,30 +119,40 @@ def run_assessment(
 
     inventory = InventoryBuilder(api, include_run_history=config.include_run_history)
     collector = SourceCollector(api)
-    raw_jobs = _select_jobs(api, inventory, config, result.errors)
+    raw_jobs = _select_jobs(api, inventory, config, result)
     log(f"Assessing {len(raw_jobs)} job(s) for DBR {target.label}")
     for position, raw in enumerate(raw_jobs, start=1):
         name = (raw.get("settings") or {}).get("name", raw.get("job_id"))
         log(f"[{position}/{len(raw_jobs)}] {name}")
-        result.jobs.append(assess_job(raw, inventory, collector, target, reviewer))
+        try:
+            assessment = assess_job(raw, inventory, collector, target, reviewer)
+        except Exception as error:  # one unexpected job shape must not end the whole run
+            assessment = _not_assessed(raw, f"assessment failed ({type(error).__name__}: {error})")
+            log(f"  {assessment.error}")
+        result.jobs.append(assessment)
     result.finished_at = datetime.now(timezone.utc)
     return result
 
 
-def _select_jobs(api, inventory: InventoryBuilder, config: AssessmentConfig, errors: list[str]) -> list[dict]:
+def _select_jobs(api, inventory: InventoryBuilder, config: AssessmentConfig, result: AssessmentResult) -> list[dict]:
     if config.job_ids:
         selected = []
         for job_id in config.job_ids:
             try:
                 selected.append(api.get_job(job_id))
             except ApiError as error:
-                errors.append(f"job {job_id}: could not be read ({error.short})")
+                result.errors.append(f"job {job_id}: could not be read ({error.short})")
         return selected
+    limit = config.max_jobs
     try:
-        return list(inventory.select_jobs(None, config.name_contains, config.max_jobs))
+        # One past the limit, to tell whether the limit cut the list short.
+        selected = list(inventory.select_jobs(config.name_contains, limit + 1 if limit else None))
     except ApiError as error:
-        errors.append(f"could not list jobs: {error}")
+        result.errors.append(f"could not list jobs: {error}")
         return []
+    if limit and len(selected) > limit:
+        result.notes.append(f"Only the first {limit} jobs were assessed; raise max_jobs to include the rest.")
+    return selected[:limit] if limit else selected
 
 
 def assess_job(
@@ -151,24 +165,24 @@ def assess_job(
     try:
         job = inventory.build(raw)
     except ApiError as error:
-        settings = raw.get("settings") or {}
-        stub = Job(raw.get("job_id"), settings.get("name", "?"), raw.get("creator_user_name"), [])
-        return JobAssessment(stub, error=f"could not read the job ({error.short})")
+        return _not_assessed(raw, f"could not read the job ({error.short})")
 
     assessment = JobAssessment(job)
-    seen: set[tuple] = set()
+    seen: dict[tuple, int] = {}  # finding key -> its index in assessment.findings
     sources: dict[str, SourceFile] = {}
     transitions: list[Transition] = []
     ansi_disabled_everywhere = True
 
     def add(findings: Iterable[Finding], task: Task) -> None:
         for finding in findings:
-            key = (finding.rule_id, finding.location.label(), finding.snippet, finding.title)
-            if key in seen:
-                continue
-            seen.add(key)
             finding.job_id, finding.job_name, finding.task_key = job.job_id, job.name, task.key
-            assessment.findings.append(finding)
+            key = (finding.rule_id, finding.location.label(), finding.snippet, finding.title)
+            if key not in seen:
+                seen[key] = len(assessment.findings)
+                assessment.findings.append(finding)
+            elif finding.severity > assessment.findings[seen[key]].severity:
+                # Shared code on a stricter cluster (for example ANSI on) keeps the higher severity.
+                assessment.findings[seen[key]] = finding
 
     for task in job.tasks:
         transition = Transition(_current_facts(task), target)
@@ -178,6 +192,7 @@ def assess_job(
         # Serverless, warehouse and pipeline compute aren't part of a cluster runtime upgrade.
         if compute is None or compute.kind not in CLUSTER_KINDS:
             continue
+        assessment.cluster_tasks += 1
         add(task_findings, task)
         transitions.append(transition)
         ansi_disabled_everywhere = ansi_disabled_everywhere and compute.ansi_disabled
@@ -199,7 +214,7 @@ def assess_job(
                 job.name, _oldest(transitions), list(sources.values()), assessment.findings,
                 ansi_disabled=ansi_disabled_everywhere,
             )
-        except (ApiError, ValueError) as error:
+        except Exception as error:  # the review is optional; keep the rule findings
             assessment.gaps.append(f"LLM review failed: {error}")
         else:
             assessment.llm_reviewed = True
@@ -211,6 +226,12 @@ def assess_job(
         key=lambda f: (-int(f.severity), f.task_key or "", f.location.label(), f.rule_id)
     )
     return assessment
+
+
+def _not_assessed(raw: dict, reason: str) -> JobAssessment:
+    settings = raw.get("settings") or {}
+    stub = Job(raw.get("job_id"), settings.get("name", "?"), raw.get("creator_user_name"), [])
+    return JobAssessment(stub, error=reason)
 
 
 def _current_facts(task: Task) -> RuntimeFacts | None:
@@ -269,10 +290,12 @@ def pin_findings(source: SourceFile, transition: Transition) -> list[Finding]:
                 findings.append(finding)
         return findings
     for cell in source.cells():
-        if cell.language not in ("python", "shell"):
+        if cell.language not in ANALYZED_LANGUAGES:  # Markdown can mention pip commands
             continue
         for line in cell.lines:
-            if line.text.strip().startswith("#"):
+            text = line.text.strip()
+            # %pip works in notebooks of every language; other pip commands are Python or shell.
+            if text.startswith("#") or not (cell.language in ("python", "shell") or text.startswith("%pip")):
                 continue
             args = pip_install_args(line.text)
             if not args:

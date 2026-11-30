@@ -3,10 +3,12 @@ import json
 import urllib.error
 
 import pytest
+from fake_workspace import serve
+from fakes import FakeApi
 
 from dbr_assess import api as api_module
 from dbr_assess.api import ApiClient, ApiError, dbfs_api_path, workspace_api_path
-from dbr_assess.llm import build_prompt, parse_findings, response_text
+from dbr_assess.llm import LlmReviewer, build_prompt, parse_findings, response_text
 from dbr_assess.rules import Severity
 from dbr_assess.runtimes import Transition, facts_for
 from dbr_assess.sources import SourceFile
@@ -14,13 +16,15 @@ from dbr_assess.sources import SourceFile
 
 def test_parses_findings_from_fenced_json_and_skips_bad_items():
     text = "```json\n" + json.dumps({"findings": [
-        {"title": "x", "severity": "BLOCKER", "cell": "2", "line": None, "confidence": "sure"},
+        {"title": "x", "severity": "BLOCKER", "cell": "2", "line": None, "confidence": "sure",
+         "file": ["/a.py"]},
         {"severity": "high"},
         "not a finding",
     ]}) + "\n```"
     [finding] = parse_findings(text)
     assert finding.severity == Severity.BLOCKER and finding.location.cell == 2
     assert finding.confidence == "low" and finding.origin == "llm"
+    assert finding.location.label() == "['/a.py'], cell 2"  # odd model output can't break sorting
 
 
 def test_parse_findings_rejects_prose():
@@ -90,3 +94,45 @@ def test_client_raises_api_errors_with_their_code(monkeypatch):
     with pytest.raises(ApiError) as raised:
         client.get_job(1)
     assert raised.value.status == 403 and raised.value.short == "HTTP 403 PERMISSION_DENIED"
+
+
+def test_endpoints_that_forward_to_an_external_provider_are_refused():
+    external = {"state": {"ready": "READY"}, "config": {"served_entities": [
+        {"name": "gpt", "external_model": {"provider": "openai", "name": "gpt-4o"}},
+    ]}}
+    hosted = {"state": {"ready": "READY"}, "config": {"served_entities": [
+        {"name": "llama", "foundation_model": {"name": "llama"}},
+    ]}}
+    api = FakeApi(endpoints={"external": external, "hosted": hosted, "starting": {"state": {"ready": "NOT_READY"}}})
+    assert "external model provider (openai)" in LlmReviewer(api, "external").check_available()
+    assert LlmReviewer(api, "hosted").check_available() is None
+    assert LlmReviewer(api, "starting").check_available() == "endpoint 'starting' is NOT_READY"
+
+
+def test_client_refuses_writes_before_they_reach_the_workspace(monkeypatch):
+    monkeypatch.setenv("no_proxy", "*")
+    with serve(FakeApi()) as workspace:
+        client = ApiClient.from_token(workspace.url, "token", sleep=lambda _: None)
+        for path in ("/api/2.1/jobs/delete", "/api/2.1/jobs/runs/submit", "/api/2.0/workspace/delete",
+                     "/serving-endpoints/../api/2.1/jobs/delete/invocations"):
+            with pytest.raises(PermissionError, match="read-only"):
+                client.post(path, {"job_id": 1})
+        client.mkdirs("/Users/someone@example.com/dbr-assess/run")  # the report folder is allowed
+    assert workspace.writes == [("POST", "/api/2.0/workspace/mkdirs")]
+
+
+def test_client_retries_a_response_that_times_out_then_raises_an_api_error(monkeypatch):
+    monkeypatch.setenv("no_proxy", "*")
+    with serve(FakeApi(jobs=[{"job_id": 1, "settings": {}}]), delay=0.3) as workspace:
+        client = ApiClient.from_token(workspace.url, "token", timeout=0.05, retries=1, sleep=lambda _: None)
+        with pytest.raises(ApiError) as raised:
+            client.get_job(1)
+    assert raised.value.error_code == "CONNECTION_ERROR" and "timed out" in raised.value.message
+    assert len(workspace.calls) == 2
+
+
+def test_client_reports_a_body_that_is_not_json(monkeypatch):
+    monkeypatch.setattr(api_module.urllib.request, "urlopen", lambda request, timeout: _Response(b"<html>"))
+    with pytest.raises(ApiError) as raised:
+        ApiClient.from_token("example.com", "token").get_job(1)
+    assert raised.value.error_code == "INVALID_RESPONSE"

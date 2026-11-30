@@ -96,10 +96,11 @@ def offline(_args) -> int:
 
 
 def seed(api: ApiClient, args) -> int:
-    root = f"/Users/{api.current_user()}/{ROOT_NAME}"
+    me = api.current_user()
+    root = f"/Users/{me}/{ROOT_NAME}"
     previous = _load_state(args.profile)
     if previous:
-        _delete_jobs(api, previous)
+        _delete_jobs(api, previous, me)
     node_type = _pick_node_type(api)
     print(f"Uploading fixtures and the tool to {root}")
     for fixture in load_fixtures():
@@ -227,13 +228,11 @@ def check_file(_api, args) -> int:
 
 def teardown(api: ApiClient, args) -> int:
     state = _load_state(args.profile) or {}
-    deleted = _delete_jobs(api, state)
     me = api.current_user()
+    deleted = _delete_jobs(api, state, me)
     for job in api.list_jobs():
-        settings = job.get("settings") or {}
-        if (settings.get("name", "").startswith(PREFIX) and TAG in (settings.get("tags") or {})
-                and job.get("creator_user_name") == me):
-            deleted += _delete_job(api, job["job_id"])
+        if _is_seeded(job, me):
+            deleted += _delete_job(api, job["job_id"], me)
     root = state.get("root") or f"/Users/{me}/{ROOT_NAME}"
     if not root.endswith(f"/{ROOT_NAME}"):
         sys.exit(f"Refusing to delete unexpected folder {root}")
@@ -257,12 +256,23 @@ def _import(api: ApiClient, path: str, content: bytes, language: str | None = No
     api.post("/api/2.0/workspace/import", body)
 
 
-def _delete_jobs(api: ApiClient, state: dict) -> int:
-    return sum(_delete_job(api, job_id) for job_id in (state.get("jobs") or {}).values())
+def _is_seeded(job: dict, me: str) -> bool:
+    settings = job.get("settings") or {}
+    return (settings.get("name", "").startswith(PREFIX) and TAG in (settings.get("tags") or {})
+            and job.get("creator_user_name") == me)
 
 
-def _delete_job(api: ApiClient, job_id: int) -> int:
+def _delete_jobs(api: ApiClient, state: dict, me: str) -> int:
+    return sum(_delete_job(api, job_id, me) for job_id in (state.get("jobs") or {}).values())
+
+
+def _delete_job(api: ApiClient, job_id: int, me: str) -> int:
+    """Delete a job only if it is one the harness seeded: a stale state file can hold
+    IDs from another workspace, where the same IDs belong to someone else's jobs."""
     try:
+        if not _is_seeded(api.get_job(job_id), me):
+            print(f"  kept job {job_id}: not a seeded validation job")
+            return 0
         api.post("/api/2.1/jobs/delete", {"job_id": job_id})
         return 1
     except ApiError as error:
@@ -334,7 +344,8 @@ def main(argv: list[str] | None = None) -> int:
         return offline(args)
     if not args.profile:
         parser.error("--profile is required for workspace commands")
-    api = ApiClient.from_sdk(args.profile)
+    # Unlike the assessment, the harness creates, runs and deletes its own jobs.
+    api = ApiClient.from_sdk(args.profile, allow_writes=True)
     handlers = {"seed": seed, "run": run_local, "notebook-run": notebook_run,
                 "preflight-run": preflight_run, "check": check_file, "teardown": teardown}
     return handlers[args.command](api, args)

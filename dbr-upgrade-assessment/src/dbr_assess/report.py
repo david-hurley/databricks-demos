@@ -53,6 +53,7 @@ def run_record(result: AssessmentResult) -> dict:
         "job_count": len(result.jobs),
         "llm_status": result.llm_status,
         "errors": "\n".join(result.errors),
+        "notes": "\n".join(result.notes),
     }
 
 
@@ -119,7 +120,14 @@ def to_json(result: AssessmentResult) -> str:
 # -- Markdown -----------------------------------------------------------------
 
 def _md(text) -> str:
-    return str(text if text is not None else "").replace("|", "\\|").replace("\n", " ")
+    """Text for a Markdown table cell: HTML-escaped (so a job named '<etl>' shows), one line."""
+    escaped = html.escape(str(text if text is not None else ""), quote=False)
+    return escaped.replace("|", "\\|").replace("\n", " ")
+
+
+def _md_code(text: str) -> str:
+    # Double backticks let a snippet hold single ones, e.g. SQL `db`.`table` names.
+    return f"`` {text} ``".replace("|", "\\|")
 
 
 def to_markdown(result: AssessmentResult) -> str:
@@ -136,8 +144,8 @@ def to_markdown(result: AssessmentResult) -> str:
         f"> {DISCLAIMER}",
         "",
     ]
-    for difference in baseline_differences(result.baseline):
-        lines.append(f"> Note: {difference}.")
+    for note in [*result.notes, *(f"{difference}." for difference in baseline_differences(result.baseline))]:
+        lines.append(f"> Note: {_md(note)}")
     lines += ["## Summary", "", "| Readiness | Jobs |", "| :-- | --: |"]
     lines += [f"| {state} | {count} |" for state, count in readiness_counts(result).items()]
     severity_counts = Counter(finding.severity for finding in result.findings)
@@ -188,15 +196,16 @@ def _markdown_job(job: JobAssessment) -> list[str]:
             "| :-- | :-- | :-- | :-- | :-- | :-- | :-- |",
         ]
         for finding in job.findings:
-            where = finding.location.label()
+            where = _md(finding.location.label())
             if finding.snippet:
-                where = f"{where}: `{finding.snippet[:120]}`" if where else f"`{finding.snippet[:120]}`"
-            issue = f"**{finding.title}**. {finding.detail}"
+                code = _md_code(finding.snippet[:120])
+                where = f"{where}: {code}" if where else code
+            issue = f"**{_md(finding.title)}**. {_md(finding.detail)}"
             if finding.reference:
                 issue += f" [ref]({finding.reference})"
             lines.append(
                 f"| {finding.severity.label} | {finding.rule_id} | {_md(finding.task_key or '-')} "
-                f"| {_md(where)} | {_md(issue)} | {_md(finding.fix)} | {finding.confidence} |"
+                f"| {where} | {issue} | {_md(finding.fix)} | {finding.confidence} |"
             )
     if job.gaps:
         lines += ["", "Not analyzed:"] + [f"- {_md(gap)}" for gap in job.gaps]
@@ -246,8 +255,8 @@ def to_html(result: AssessmentResult) -> str:
         "</ul>",
         f'<div class="note">{_e(DISCLAIMER)}</div>',
     ]
-    for difference in baseline_differences(result.baseline):
-        parts.append(f'<div class="note">{_e(difference)}.</div>')
+    for note in [*result.notes, *(f"{difference}." for difference in baseline_differences(result.baseline))]:
+        parts.append(f'<div class="note">{_e(note)}</div>')
     parts.append("<h3>Summary</h3><table><tr><th>Readiness</th><th>Jobs</th></tr>")
     for state, count in readiness_counts(result).items():
         parts.append(f"<tr><td>{_tag(state)}</td><td>{count}</td></tr>")
@@ -353,26 +362,33 @@ def write_workspace(api, result: AssessmentResult, folder: str) -> str:
     return run_folder
 
 
+def _columns(ddl: str) -> list[str]:
+    return [column.strip().split(" ")[0] for column in ddl.split(",")]
+
+
 def write_tables(spark, result: AssessmentResult, schema: str, location: str | None = None) -> list[str]:
-    """Append this run to <schema>.runs, <schema>.jobs and <schema>.findings (Delta)."""
+    """Append this run to <schema>.runs, <schema>.jobs and <schema>.findings (Delta).
+
+    Refuses, before writing anything, when one of those tables already exists with
+    other columns, so a schema that holds unrelated tables is never changed.
+    """
     if not _SCHEMA_NAME.match(schema):
         raise ValueError(f"not a schema name: {schema!r}")
-    if location:
-        if "'" in location:
-            raise ValueError("the schema location can't contain quotes")
-        spark.sql(f"CREATE SCHEMA IF NOT EXISTS {schema} LOCATION '{location}'")
-    else:
-        spark.sql(f"CREATE SCHEMA IF NOT EXISTS {schema}")
-    tables = []
-    for name, ddl, records in (
-        ("runs", RUN_SCHEMA, [run_record(result)]),
-        ("jobs", JOB_SCHEMA, [job_record(result, job) for job in result.jobs]),
-        ("findings", FINDING_SCHEMA, finding_records(result)),
-    ):
-        columns = [column.strip().split(" ")[0] for column in ddl.split(",")]
-        rows = [tuple(record.get(column) for column in columns) for record in records]
-        frame = spark.createDataFrame(rows, ddl)
-        table = f"{schema}.{name}"
-        frame.write.format("delta").mode("append").option("mergeSchema", "true").saveAsTable(table)
-        tables.append(table)
-    return tables
+    if location and "'" in location:
+        raise ValueError("the schema location can't contain quotes")
+    outputs = [
+        (f"{schema}.runs", RUN_SCHEMA, [run_record(result)]),
+        (f"{schema}.jobs", JOB_SCHEMA, [job_record(result, job) for job in result.jobs]),
+        (f"{schema}.findings", FINDING_SCHEMA, finding_records(result)),
+    ]
+    spark.sql(f"CREATE SCHEMA IF NOT EXISTS {schema}" + (f" LOCATION '{location}'" if location else ""))
+    for table, ddl, _ in outputs:
+        if spark.catalog.tableExists(table) and spark.table(table).columns != _columns(ddl):
+            raise ValueError(
+                f"{table} already exists and wasn't written by this version of dbr-assess; "
+                "choose another output schema"
+            )
+    for table, ddl, records in outputs:
+        rows = [tuple(record.get(column) for column in _columns(ddl)) for record in records]
+        spark.createDataFrame(rows, ddl).write.format("delta").mode("append").saveAsTable(table)
+    return [table for table, _, _ in outputs]

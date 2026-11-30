@@ -23,6 +23,7 @@ dbutils.widgets.text("schema_location", "")
 # COMMAND ----------
 
 import base64
+import itertools
 import json
 import os
 import platform
@@ -37,6 +38,7 @@ TOKEN = context.apiToken().get()
 results = []
 
 
+# A bare client for the checks that must work before (or without) the package import.
 def call(method, path, params=None, *, body=None):
     url = HOST + path + ("?" + urllib.parse.urlencode(params) if params else "")
     request = urllib.request.Request(
@@ -101,14 +103,23 @@ package = {}
 def check_import():
     sys.path.insert(0, os.path.join(project_root, "src"))
     import dbr_assess
-    from dbr_assess.api import ApiClient
+    from dbr_assess.api import ApiClient, ApiError, dbfs_api_path
     from dbr_assess.inventory import InventoryBuilder
+    from dbr_assess.llm import LlmReviewer
     from dbr_assess.sources import SourceCollector
 
-    package.update(api=ApiClient.from_notebook(dbutils), InventoryBuilder=InventoryBuilder,
-                   SourceCollector=SourceCollector)
+    package.update(api=ApiClient.from_notebook(dbutils), ApiError=ApiError, dbfs_api_path=dbfs_api_path,
+                   InventoryBuilder=InventoryBuilder, LlmReviewer=LlmReviewer, SourceCollector=SourceCollector)
     record("Import the package", "PASS",
-           f"dbr_assess {dbr_assess.__version__} from {project_root}/src")
+           f"dbr_assess {dbr_assess.__version__} from {os.path.dirname(dbr_assess.__file__)}")
+
+
+def package_missing(name):
+    """The remaining checks use the tool's own API client, so they need the import."""
+    if "api" in package:
+        return False
+    record(name, "SKIP", "the package didn't import")
+    return True
 
 
 run_check("Runtime", check_runtime)
@@ -117,7 +128,7 @@ run_check("Sign-in from the notebook", check_sign_in,
           "The notebook context couldn't call the API; check workspace network settings.")
 run_check("Import the package", check_import,
           "Workspace files couldn't be imported on this cluster. Build the wheel, upload it to "
-          "DBFS and install it with %pip instead (see the README).")
+          "DBFS and install it with %pip instead (see docs/reference.md).")
 
 # COMMAND ----------
 
@@ -125,24 +136,17 @@ sample = {"jobs": [], "notebook": None, "dbfs": None, "cluster": None}
 
 
 def check_jobs():
+    if package_missing("List jobs"):
+        return
     limit = int(widget("sample_jobs") or 50)
-    token, jobs = None, []
-    while len(jobs) < limit:
-        page = call("GET", "/api/2.1/jobs/list",
-                    {"limit": 25, "expand_tasks": "true", **({"page_token": token} if token else {})})
-        jobs += page.get("jobs", [])
-        token = page.get("next_page_token")
-        if not page.get("has_more") or not token:
-            break
-    sample["jobs"] = jobs[:limit]
-    status = "PASS" if jobs else "WARN"
-    record("List jobs", status, f"{len(sample['jobs'])} job(s) sampled",
+    jobs = list(itertools.islice(package["api"].list_jobs(), limit))
+    sample["jobs"] = jobs
+    record("List jobs", "PASS" if jobs else "WARN", f"{len(jobs)} job(s) sampled",
            "" if jobs else "No jobs are visible to this user; run as a workspace admin to see them all.")
 
 
 def check_parsing():
-    if "InventoryBuilder" not in package:
-        record("Parse your jobs", "SKIP", "the package didn't import")
+    if package_missing("Parse your jobs"):
         return
     builder = package["InventoryBuilder"](package["api"], include_run_history=False)
     kinds, runtimes, task_types, failures = {}, {}, {}, []
@@ -182,15 +186,11 @@ def check_export():
     if not sample["notebook"]:
         record("Export a notebook", "SKIP", "no workspace notebook task in the sample")
         return
-    if "SourceCollector" in package:
-        loaded = package["SourceCollector"](package["api"]).load(sample["notebook"], "workspace", "notebook")
-        if isinstance(loaded, str):
-            record("Export a notebook", "FAIL", loaded, "The user needs read access to the jobs' notebooks.")
-        else:
-            record("Export a notebook", "PASS", f"{sample['notebook']}: {len(loaded.cells())} cells")
-        return
-    exported = call("GET", "/api/2.0/workspace/export", {"path": sample["notebook"], "format": "SOURCE"})
-    record("Export a notebook", "PASS", f"{sample['notebook']}: {len(exported.get('content', ''))} bytes")
+    loaded = package["SourceCollector"](package["api"]).load(sample["notebook"], "workspace", "notebook")
+    if isinstance(loaded, str):
+        record("Export a notebook", "FAIL", loaded, "The user needs read access to the jobs' notebooks.")
+    else:
+        record("Export a notebook", "PASS", f"{sample['notebook']}: {len(loaded.cells())} cells")
 
 
 def check_dbfs():
@@ -198,18 +198,18 @@ def check_dbfs():
     if not path:
         record("Read from DBFS", "SKIP", "no task in the sample uses a DBFS file or init script")
         return
-    api_path = path[len("dbfs:"):] if path.startswith("dbfs:") else path
+    missing = False
     try:
-        call("GET", "/api/2.0/dbfs/read", {"path": api_path, "length": 1024})
+        package["api"].dbfs_read_text(path, 1024)
         rest_ok, rest = True, "readable through the DBFS API"
-    except Exception as error:
-        rest_ok, rest = False, f"not readable through the DBFS API ({error})"[:200]
-    local = "/dbfs" + api_path
+    except package["ApiError"] as error:
+        rest_ok, rest, missing = False, f"not readable through the DBFS API ({error.short})", error.status == 404
+    local = "/dbfs" + package["dbfs_api_path"](path)
     fuse_ok = os.path.exists(local)
     fuse = ("readable at " if fuse_ok else "not visible at ") + local
     if rest_ok or fuse_ok:
         record("Read from DBFS", "PASS", f"{path}: {rest}; {fuse}")
-    elif "RESOURCE_DOES_NOT_EXIST" in rest or "HTTP 404" in rest:
+    elif missing:
         # The API answered; the job just points at a file that isn't there.
         record("Read from DBFS", "WARN", f"{path} doesn't exist, though the DBFS API works",
                "A job references a missing DBFS file; the assessment will list it as not analyzed.")
@@ -242,9 +242,13 @@ def check_endpoint():
     if not name:
         record("LLM endpoint", "SKIP", "no endpoint named; the assessment will use rules only")
         return
-    endpoint = call("GET", f"/api/2.0/serving-endpoints/{urllib.parse.quote(name)}")
-    ready = (endpoint.get("state") or {}).get("ready")
-    record("LLM endpoint", "PASS" if ready in (None, "READY") else "WARN", f"{name}: {ready}")
+    if package_missing("LLM endpoint"):
+        return
+    problem = package["LlmReviewer"](package["api"], name).check_available()
+    if problem:
+        record("LLM endpoint", "WARN", problem, "The assessment will skip the LLM review and use rules only.")
+    else:
+        record("LLM endpoint", "PASS", f"{name} is ready")
 
 
 def check_report_folder():
@@ -285,21 +289,67 @@ run_check("Write result tables", check_tables,
 
 # COMMAND ----------
 
-colors = {"PASS": "#067647", "WARN": "#b54708", "FAIL": "#b42318", "SKIP": "#667085", "INFO": "#475467"}
 import html
 
+# What each check makes sure of, in plain terms. Every recorded check needs an entry.
+WHAT_IT_CHECKS = {
+    "Runtime": "This cluster can run the tool: DBR 13.3 LTS or later (Python 3.10+). This is the cluster "
+               "you run the tool on, not the runtime your jobs use.",
+    "Access mode": "This cluster's access mode, for the record. Any mode that runs Python works.",
+    "Sign-in from the notebook": "The tool can call the workspace API as you, using the notebook's own "
+                                 "sign-in. There's no token to create.",
+    "Import the package": "The tool's code loads from the folder you imported it into.",
+    "List jobs": "Which jobs you can see. The assessment covers only these, so run it as a workspace admin "
+                 "to cover every job.",
+    "Parse your jobs": "The tool reads the settings of a sample of your real jobs (tasks, clusters, "
+                       "runtimes) without errors. It only reads them.",
+    "Export a notebook": "The tool can read the code your jobs run. Code you can't read is listed as "
+                         "not analyzed.",
+    "Read from DBFS": "The tool can read code and init scripts kept on DBFS or mounts.",
+    "Read an all-purpose cluster": "The tool can read the runtime and libraries of the all-purpose clusters "
+                                   "your jobs use. Otherwise those tasks are assessed as an unknown runtime.",
+    "LLM endpoint": "Optional: the serving endpoint for the LLM code review is ready and keeps code in the "
+                    "workspace. Without one, the assessment uses its rules only.",
+    "Write the report folder": "The tool can save its reports in your workspace folder. It writes one "
+                               "small file there and deletes it.",
+    "Write result tables": "Optional: the tool can save results as Delta tables in the schema you name. "
+                           "It writes a one-row table, reads it back and drops it.",
+}
+STATUS_MEANING = {
+    "PASS": "works",
+    "WARN": "works, but the assessment will miss something: read What to do",
+    "FAIL": "fix this before running the assessment",
+    "SKIP": "not needed for this setup",
+    "INFO": "for the record, nothing to do",
+}
+colors = {"PASS": "#067647", "WARN": "#b54708", "FAIL": "#b42318", "SKIP": "#667085", "INFO": "#475467"}
+
+
+def tag(status):
+    return f"<span style='color:#fff;background:{colors[status]};padding:1px 6px;border-radius:3px'>{status}</span>"
+
+
 rows = "".join(
-    f"<tr><td>{html.escape(r['check'])}</td>"
-    f"<td style='color:#fff;background:{colors[r['status']]}'>{r['status']}</td>"
+    f"<tr><td><b>{html.escape(r['check'])}</b></td><td>{tag(r['status'])}</td>"
+    f"<td>{html.escape(WHAT_IT_CHECKS[r['check']])}</td>"
     f"<td>{html.escape(r['detail'])}</td><td>{html.escape(r['advice'])}</td></tr>"
     for r in results
 )
 failed = [r["check"] for r in results if r["status"] == "FAIL"]
-verdict = "Ready to run the assessment." if not failed else "Fix these before running: " + ", ".join(failed)
+warned = [r["check"] for r in results if r["status"] == "WARN"]
+if failed:
+    verdict = "Fix these, then run this preflight again: " + ", ".join(failed)
+elif warned:
+    verdict = "Ready to run the assessment. First read What to do for: " + ", ".join(warned)
+else:
+    verdict = "Ready to run the assessment."
+legend = "<br>".join(f"{tag(status)} {html.escape(meaning)}" for status, meaning in STATUS_MEANING.items())
 displayHTML(
     "<div style='font-family:sans-serif;font-size:13px'><h3>Preflight</h3>"
-    f"<p><b>{verdict}</b></p><table border='1' cellpadding='4' style='border-collapse:collapse'>"
-    f"<tr><th>Check</th><th>Status</th><th>Detail</th><th>Advice</th></tr>{rows}</table></div>"
+    f"<p style='font-size:15px'><b>{html.escape(verdict)}</b></p><p>{legend}</p>"
+    "<table border='1' cellpadding='4' style='border-collapse:collapse'>"
+    "<tr><th>Check</th><th>Status</th><th>What it checks</th><th>Result</th><th>What to do</th></tr>"
+    f"{rows}</table></div>"
 )
 
 # COMMAND ----------

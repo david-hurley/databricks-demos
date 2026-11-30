@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 from dbr_assess.api import ApiError, dbfs_api_path, workspace_api_path
 
 USER_HOME = "/Users/someone@example.com"
@@ -159,9 +161,16 @@ class FakeFrame:
 class FakeSpark:
     version = "3.4.1"
 
-    def __init__(self):
+    def __init__(self, tables=None, conf=None):
         self.statements: list[str] = []
         self.saved: dict[str, FakeFrame] = {}
+        self.tables = dict(tables or {})  # name -> columns, for tables that already exist
+        self.catalog = SimpleNamespace(tableExists=lambda name: name in self.tables)
+        settings = dict(conf or {})
+        self.conf = SimpleNamespace(get=lambda key, *default: settings.get(key, *default))
+
+    def table(self, name):
+        return SimpleNamespace(columns=self.tables[name])
 
     def sql(self, statement):
         self.statements.append(statement)
