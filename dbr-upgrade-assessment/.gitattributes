@@ -1,4 +1,0 @@
-# Internal-only folders: left out of `git archive` and GitHub "Download ZIP" copies sent to customers.
-/tickets export-ignore
-/tests export-ignore
-/validation export-ignore

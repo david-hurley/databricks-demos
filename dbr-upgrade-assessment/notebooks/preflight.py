@@ -1,12 +1,11 @@
 # Databricks notebook source
+# DBTITLE 1,About this notebook
 # MAGIC %md
 # MAGIC # Runtime assessment preflight
 # MAGIC
-# MAGIC Checks, in this workspace and on this cluster, everything the assessment relies on: the
-# MAGIC Python version, notebook sign-in, importing the package, reading jobs, clusters, notebooks
-# MAGIC and DBFS files, and the tool's own parsing of a sample of your real jobs. It makes only
-# MAGIC GET requests and never writes workspace files, tables, jobs, or clusters. Running the
-# MAGIC notebook still consumes the attached cluster and produces normal platform audit records.
+# MAGIC Checks that the assessment will work on this cluster and in this workspace: the runtime, sign-in,
+# MAGIC loading the tool, reading jobs, clusters, notebooks and DBFS files, and reading a sample of your
+# MAGIC jobs. It only reads and changes nothing.
 # MAGIC
 # MAGIC Run it before `run_assessment`, on the cluster you plan to use for that.
 
@@ -124,6 +123,7 @@ run_check("Import the package", check_import,
 
 # COMMAND ----------
 
+# DBTITLE 1,Check jobs and code access
 sample = {"jobs": [], "notebook": None, "dbfs": None, "cluster": None}
 
 
@@ -171,7 +171,7 @@ def check_parsing():
     detail = (f"task types {task_types}; compute {kinds}; current runtimes {runtimes}"
               + (f"; {len(failures)} failed: {failures[:3]}" if failures else ""))
     record("Parse your jobs", "FAIL" if failures else "PASS", detail,
-           "Send the failing job IDs to the tool's maintainers." if failures else "")
+           "Send the failing job IDs to your Databricks contact." if failures else "")
 
 
 def check_export():

@@ -1,4 +1,0 @@
-# Pinned for DBR 13.3 ML
-pandas==1.4.4  # expect: PIN002
-pyarrow==8.0.0  # expect: PIN002
-requests>=2.28

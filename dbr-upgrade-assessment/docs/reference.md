@@ -1,31 +1,25 @@
 # Databricks Runtime upgrade assessment: reference
 
-The simple guide is the [README](../README.md).
+Start with the [README](../README.md). This page covers the details.
 
-A read-only assessment for jobs moving to a newer Databricks Runtime, **16.4 LTS by default**.
-It supports Hive metastore workspaces and classic compute, needs no Unity Catalog, and never runs
-or changes your jobs or clusters.
+The tool assesses jobs moving to a newer Databricks Runtime, **16.4 LTS by default**. It works with
+Hive metastore workspaces and classic compute, and needs no Unity Catalog.
 
 ## What it does
 
-For every selected job visible to the caller, the tool:
+For each selected job you can see, the tool:
 
-1. Resolves task compute, runtimes, Spark settings, init scripts, containers, and installed libraries.
-2. Exports notebooks, Python files, and SQL files from the workspace or DBFS. It follows literal
-   `%run`, `dbutils.notebook.run(...)`, and `%pip install -r` references and reads requirements files
-   and supported init scripts.
-3. Applies 46 code rules and 9 version-pin rules, plus cluster and library checks. A rule applies
-   only when the move from the job's current runtime to the target crosses the change it checks.
-   Python environment markers in requirements are evaluated against the target runtime's Python
-   version.
-4. Optionally sends source and existing findings to an explicitly selected model serving endpoint.
-5. Assigns `blocked`, `needs changes`, `review`, `no issues found`, or `not assessed` readiness and
-   lists coverage gaps.
+1. Reads the job's compute: runtime, Spark settings, init scripts, containers and libraries.
+2. Reads the notebooks, Python files and SQL files it runs, from the workspace or DBFS. It follows
+   `%run`, `dbutils.notebook.run(...)` and `%pip install -r` when the path is written out literally.
+3. Applies 46 code rules, 9 version-pin rules, and cluster and library checks. A rule applies only
+   if the change it checks falls between the job's current runtime and the target.
+4. Optionally asks a model serving endpoint you choose to review the code.
+5. Gives each job a readiness level and lists anything it couldn't read.
 
-The default API client is GET-only. It has no workspace report or Delta-table writer and cannot
-create, run, edit, or delete jobs or clusters. Reports are displayed in the notebook or written only
-to the caller's local directory. API reads and notebook execution still produce normal audit records;
-notebook execution consumes the attached cluster.
+It only reads. It cannot create, run, edit or delete jobs or clusters, and it writes no tables or
+workspace files. The notebook shows the report; the laptop CLI writes it to a local folder. Its API
+calls appear in audit logs as usual.
 
 ## Rule coverage
 
@@ -33,8 +27,7 @@ For targets 16.4 LTS and 17.3 LTS, component versions are taken from the release
 target covers Spark 4.0, Scala 2.13, Python 3.12, pandas 2.2.3, NumPy 2.1.3, and PyArrow 19.0.1.
 The default 16.4 target keeps Spark 3.5.2, Scala 2.12, pandas 1.5.3 and NumPy 1.26.4, so the ANSI,
 PySpark 4.0, pandas 2, NumPy 2, Scala 2.13 and DBR 17.3 rows below apply only to the 17.3 target.
-Finding text names the selected target (for example "DBR 16.4 LTS runs Python 3.12.3"); other
-targets borrow the nearest LTS facts and are marked approximate.
+Other targets use the nearest LTS versions and are marked approximate.
 
 | Area | Examples |
 | :-- | :-- |
@@ -57,22 +50,19 @@ targets borrow the nearest LTS facts and are marked approximate.
 | `16.4` (default) | Python 3.12 removals, NumPy 1.24 removals, Spark 3.5 changes, version pins without Python 3.12 wheels, Java 8 → 17, library builds, cluster settings |
 | `17.3` | All of the above, plus ANSI SQL mode on by default, PySpark 4.0, pandas 2, NumPy 2, Scala 2.13, and DBR 17.3 default changes |
 
-The report's *Clusters* section lists findings on all-purpose clusters once per cluster, with the
-jobs that use each one.
+A clean 16.4 report says nothing about 17.3. If you plan to move to 17.3 later, run both targets.
 
-A clean 16.4 report says nothing about 17.3; run both targets if a later move to 17.3 is planned.
+The report's *Clusters* section lists findings for each all-purpose cluster once, with the jobs that
+use it.
 
 ## Running in a workspace
 
-Requirements: a classic cluster on DBR 13.3 LTS or later (Python 3.10+), with no packages to
-install. The recommended setup is a dedicated single-node 16.4 LTS cluster created only for the run;
-see *Assessment cluster* below. Importing the project creates the tool's own workspace files, as
-does any optional manual wheel upload. The assessment itself performs only reads.
+You need a classic cluster on DBR 13.3 LTS or later. Nothing has to be installed on it.
 
-`notebooks/preflight` checks the runtime, sign-in, package import, access to jobs/notebooks/clusters/
-DBFS, and parsing of a job sample. It contains no workspace-file or table write probes.
-`notebooks/run_assessment` displays HTML and exits a JSON summary keyed by job ID. `target_dbr`
-defaults to `16.4`; `max_jobs=0` means unlimited. It has no `output_folder` or `output_schema` mode.
+* `notebooks/preflight` checks the runtime, sign-in, loading the tool, access to jobs, notebooks,
+  clusters and DBFS, and reads a sample of your jobs.
+* `notebooks/run_assessment` shows the report and returns a JSON summary keyed by job ID.
+  `max_jobs=0` means no limit.
 
 ### Assessment cluster
 
@@ -113,21 +103,16 @@ access mode to No isolation shared and run the preflight again.
 
 ### LLM review (opt-in)
 
-Disabled by default. Setting `llm_endpoint` or `--llm-endpoint` opts into endpoint invocations,
-serving charges, and any endpoint or inference logging. Endpoints that forward requests to an
-external model provider are refused, so your code is not sent outside the workspace that way. Only
-use a custom endpoint you trust with your source code. Requests to the endpoint are never retried
-automatically.
+Off by default. Setting `llm_endpoint` (or `--llm-endpoint`) sends each job's code to that serving
+endpoint, which incurs serving charges and may be logged by the endpoint. Endpoints that forward to
+an external model provider are refused. Only use an endpoint you trust with your code; it needs
+`CAN QUERY`. Requests are not retried.
 
-### Permissions
+### Permissions and data
 
-The caller sees only jobs, source, and clusters available to its identity. Use selected job IDs and a
-least-privilege identity where possible; workspace admin is needed only to see every job.
-LLM review additionally needs `CAN QUERY` on the selected endpoint.
-
-Reports contain job names, paths, and matching code snippets. Local reports inherit the destination
-directory's protections. Endpoint invocations may also store source in inference tables or AI Gateway
-logs.
+The tool sees only the jobs, code and clusters the person running it can see. A workspace admin is
+needed only to cover every job. Reports contain job names, paths and code snippets, so store them
+accordingly.
 
 ## From a laptop
 
@@ -138,17 +123,14 @@ dbr-assess --profile <profile> --job-id 123 --out ./assessment
 dbr-assess --profile <profile> --target 17.3 --job-id 123 --out ./assessment-17.3
 ```
 
-`--profile` is required. Without `--llm-endpoint`, every workspace request is a GET and reports are
-written only locally.
+`--profile` is required. Reports are written only to the `--out` folder.
 
 ## Limits
 
-- Static analysis cannot prove a job works on the target runtime.
-- Git sources, binary package code, cloud/volume sources, dynamic references, sources beyond the
-  recursion limit, and content beyond the per-file byte limit produce coverage gaps.
-- Unread task code, requirements, init scripts, or binary libraries prevent `no issues found` readiness.
-- ML runtimes use standard-runtime library versions. DBR 10.4 LTS and non-LTS versions are approximate.
-- Pattern rules carry confidence levels; inspect low-confidence findings manually.
-- Endpoints that forward to an external model provider are refused. The tool cannot check what a
-  custom endpoint's code does, what it logs, or where it sends data. Requests can incur charges and
-  are not retried.
+* Reading code can't prove a job works on the target runtime; test it there.
+* Code in Git, inside JARs or wheels, in cloud storage or volumes, built from variables, nested too
+  deep, or over the size limit is listed under *Not analyzed*.
+* A job with unread code, requirements, init scripts or binary libraries can't be `no issues found`.
+* ML runtimes are checked with standard-runtime library versions. DBR 10.4 LTS and non-LTS
+  versions are approximate.
+* Check low-confidence findings by hand.

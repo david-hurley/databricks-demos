@@ -3,12 +3,8 @@
 # MAGIC %md
 # MAGIC # Runtime upgrade assessment (read-only)
 # MAGIC
-# MAGIC Reads jobs, clusters, and source code without changing them. The report is displayed below;
-# MAGIC this notebook never uploads reports or writes tables. Its API client permits only GET requests
-# MAGIC unless you explicitly opt into LLM review. Running the notebook consumes the attached cluster
-# MAGIC and produces normal platform audit records.
-# MAGIC
-# MAGIC Runs on Databricks Runtime 13.3 LTS or later, on any access mode that can run Python.
+# MAGIC Reads your jobs, clusters and code without changing them, and shows the report below. It writes no
+# MAGIC tables or files. Run `preflight` first, on the same cluster (DBR 13.3 LTS or later).
 # MAGIC
 # MAGIC | Widget | Meaning |
 # MAGIC | :-- | :-- |
