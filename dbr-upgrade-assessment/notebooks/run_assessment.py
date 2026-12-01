@@ -1,4 +1,5 @@
 # Databricks notebook source
+# DBTITLE 1,About this notebook
 # MAGIC %md
 # MAGIC # Runtime upgrade assessment (read-only)
 # MAGIC
@@ -11,11 +12,11 @@
 # MAGIC
 # MAGIC | Widget | Meaning |
 # MAGIC | :-- | :-- |
-# MAGIC | `target_dbr` | Runtime to assess against, e.g. `17.3` |
+# MAGIC | `target_dbr` | Runtime to assess against; default `16.4`, or for example `17.3` |
 # MAGIC | `job_ids` | Comma-separated job IDs; empty assesses every job you can see |
 # MAGIC | `name_contains` | Only jobs whose name contains this text |
 # MAGIC | `max_jobs` | Upper limit when assessing every job; `0` means unlimited |
-# MAGIC | `llm_endpoint` | Optional endpoint for LLM review; empty means GET-only, rules-only analysis |
+# MAGIC | `llm_endpoint` | Optional serving endpoint for an extra LLM review; leave empty for read-only, rules-only analysis |
 
 # COMMAND ----------
 

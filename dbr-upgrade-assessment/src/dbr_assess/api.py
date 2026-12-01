@@ -2,7 +2,7 @@
 
 Model invocations require explicit opt-in when constructing the client. Every other
 request is GET-only: the assessment cannot upload files, create tables, run jobs,
-or change clusters through this client. Validation is offline-only.
+or change clusters through this client.
 """
 
 from __future__ import annotations

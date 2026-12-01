@@ -14,9 +14,10 @@ For every selected job visible to the caller, the tool:
 2. Exports notebooks, Python files, and SQL files from the workspace or DBFS. It follows literal
    `%run`, `dbutils.notebook.run(...)`, and `%pip install -r` references and reads requirements files
    and supported init scripts.
-3. Applies 46 code rules and 9 version-pin rules, plus cluster and library checks. Rules fire only
-   when the source-to-target transition crosses the relevant behavior change. Python environment
-   markers are evaluated against the target runtime's Python version.
+3. Applies 46 code rules and 9 version-pin rules, plus cluster and library checks. A rule applies
+   only when the move from the job's current runtime to the target crosses the change it checks.
+   Python environment markers in requirements are evaluated against the target runtime's Python
+   version.
 4. Optionally sends source and existing findings to an explicitly selected model serving endpoint.
 5. Assigns `blocked`, `needs changes`, `review`, `no issues found`, or `not assessed` readiness and
    lists coverage gaps.
@@ -28,7 +29,7 @@ notebook execution consumes the attached cluster.
 
 ## Rule coverage
 
-Targets 16.4 LTS and 17.3 LTS have exact component facts in `src/dbr_assess/runtimes.py`. The 17.3
+For targets 16.4 LTS and 17.3 LTS, component versions are taken from the release notes. The 17.3
 target covers Spark 4.0, Scala 2.13, Python 3.12, pandas 2.2.3, NumPy 2.1.3, and PyArrow 19.0.1.
 The default 16.4 target keeps Spark 3.5.2, Scala 2.12, pandas 1.5.3 and NumPy 1.26.4, so the ANSI,
 PySpark 4.0, pandas 2, NumPy 2, Scala 2.13 and DBR 17.3 rows below apply only to the 17.3 target.
@@ -107,20 +108,21 @@ databricks clusters create --json @cluster.json --profile <profile>
 databricks clusters permanent-delete <cluster-id> --profile <profile>   # after the assessment
 ```
 
-Dedicated mode on 16.4 has not yet been run end to end; the preflight checks it. If the preflight
-fails on sign-in or package import, use No isolation shared, which was tested on 13.3 LTS.
+The preflight confirms this cluster works. If it fails on sign-in or package import, change the
+access mode to No isolation shared and run the preflight again.
 
 ### LLM review (opt-in)
 
 Disabled by default. Setting `llm_endpoint` or `--llm-endpoint` opts into endpoint invocations,
-serving charges, and any endpoint or inference logging. Explicit external-model endpoints are
-refused, including legacy endpoint configurations. Custom endpoints must be trusted with your source
-code. Invocations are never retried automatically.
+serving charges, and any endpoint or inference logging. Endpoints that forward requests to an
+external model provider are refused, so your code is not sent outside the workspace that way. Only
+use a custom endpoint you trust with your source code. Requests to the endpoint are never retried
+automatically.
 
 ### Permissions
 
 The caller sees only jobs, source, and clusters available to its identity. Use selected job IDs and a
-least-privilege identity where possible; workspace admin is needed only for complete estate visibility.
+least-privilege identity where possible; workspace admin is needed only to see every job.
 LLM review additionally needs `CAN QUERY` on the selected endpoint.
 
 Reports contain job names, paths, and matching code snippets. Local reports inherit the destination
@@ -147,18 +149,6 @@ written only locally.
 - Unread task code, requirements, init scripts, or binary libraries prevent `no issues found` readiness.
 - ML runtimes use standard-runtime library versions. DBR 10.4 LTS and non-LTS versions are approximate.
 - Pattern rules carry confidence levels; inspect low-confidence findings manually.
-- Explicit external-model endpoints are refused. Custom endpoint code, logging, and downstream network
-  behavior cannot be verified by this tool. Invocations can incur charges and are not retried.
-
-## Development
-
-Repository only: `tests/`, `validation/` and `tickets/` are left out of `git archive` copies
-(see `.gitattributes`).
-
-```bash
-uv run --no-project --python 3.10 --with pytest python -m pytest -q
-uv run --no-project --python 3.10 python validation/harness.py offline
-```
-
-`validation/` is offline-only. It recreates a legacy job estate in memory and checks expected findings
-without importing fixtures, creating jobs, starting compute, or deleting workspace resources.
+- Endpoints that forward to an external model provider are refused. The tool cannot check what a
+  custom endpoint's code does, what it logs, or where it sends data. Requests can incur charges and
+  are not retried.

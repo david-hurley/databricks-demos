@@ -241,6 +241,7 @@ run_check("LLM endpoint", check_endpoint)
 
 # COMMAND ----------
 
+# DBTITLE 1,Show preflight results
 import html
 
 # What each check makes sure of, in plain terms. Every recorded check needs an entry.
@@ -260,8 +261,9 @@ WHAT_IT_CHECKS = {
     "Read from DBFS": "The tool can read code and init scripts kept on DBFS or mounts.",
     "Read an all-purpose cluster": "The tool can read the runtime and libraries of the all-purpose clusters "
                                    "your jobs use. Otherwise those tasks are assessed as an unknown runtime.",
-    "LLM endpoint": "Optional: explicitly configured external-model endpoints are refused. Custom endpoints "
-                    "must be trusted with job code and can incur serving cost or create inference logs.",
+    "LLM endpoint": "Optional: the endpoint named for the extra LLM review is ready to use. Endpoints that "
+                    "forward to an external model provider are refused. Only use an endpoint you trust "
+                    "with your job code; it can incur serving costs and may log requests.",
 }
 STATUS_MEANING = {
     "PASS": "works",

@@ -18,11 +18,12 @@ tables or files. It reads code but does not run it, so a clean result still need
 1. **Create a cluster just for this run**: single node, Databricks Runtime 16.4 LTS
    (`16.4.x-scala2.12`), Dedicated access mode assigned to you, 4 cores / 16 GB, no libraries or init
    scripts, auto-terminate after 30 minutes.
-2. **Import this folder** into your workspace, for example under `/Workspace/Users/<you>/dbr-assess`.
+2. **Import this folder** into your workspace, for example under `/Workspace/Users/<you>/dbr-assess`
+   (as a Git folder, or with `databricks workspace import-dir`). Keep the folder layout as it is.
 3. **Open `notebooks/preflight`**, attach the cluster, and click **Run all**.
 4. **Open `notebooks/run_assessment`** on the same cluster. Leave `job_ids` empty to assess every job
-   you can see (up to 200), or list a few job IDs to start. Click **Run all**; the report appears at
-   the bottom.
+   you can see (up to 200; change `max_jobs` to include more), or list a few job IDs to start. Click
+   **Run all**; the report appears at the bottom.
 5. **Delete the cluster** when you're done.
 
 Run as a workspace admin to include every job; otherwise only jobs you can see are assessed.
@@ -35,7 +36,8 @@ Run as a workspace admin to include every job; otherwise only jobs you can see a
 | Ready to run the assessment. First read What to do for: ... | Read those rows; the report will miss what they describe. |
 | Fix these, then run this preflight again: ... | Follow the *What to do* column, then rerun preflight. |
 
-If it fails on sign-in or package import, change the cluster's access mode to No isolation shared.
+If it fails on sign-in or package import, change the cluster's access mode to No isolation shared
+and run the preflight again.
 
 ## How to read the report
 
@@ -47,10 +49,13 @@ Each job gets one readiness level; the jobs table lists the worst first.
 | needs changes | Very likely to fail, or to give different results | Make the listed changes |
 | review | Might behave differently | The job's owner decides |
 | no issues found | No known issue, and all its code was read; not proof it works | Test it on 16.4 |
-| not assessed | Some code couldn't be read (for example JARs or code in Git) | Read *Not analyzed* and check it by hand |
+| not assessed | Some code couldn't be read (for example JARs or code in Git), or the job doesn't run on a cluster (for example serverless only) | Read *Not analyzed* and check it by hand |
 
 Each job's details show where the issue is, what to change, and how confident the finding is. Check
 low-confidence findings by hand.
+
+A job at any readiness level can also list code under *Not analyzed*. The tool couldn't read that
+code, so check it by hand too.
 
 ## Then
 
