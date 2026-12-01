@@ -11,11 +11,23 @@ import re
 from dataclasses import dataclass
 from typing import Callable, Mapping
 
-from ..runtimes import Transition, compare_versions, version_tuple
+from ..runtimes import RuntimeFacts, Transition, compare_versions, version_tuple
 from ..sources import ANALYZED_LANGUAGES, COMMENT_PREFIXES, Cell, SourceFile, SourceLine
 from .model import Finding, Location, Severity
 
 MAX_HITS_PER_RULE = 25
+
+
+def fill_target(text: str, target: RuntimeFacts) -> str:
+    """Replace target placeholders in rule text with the selected runtime's facts."""
+    for key, value in (
+        ("{target}", f"DBR {target.label}"), ("{python}", target.python),
+        ("{numpy}", target.numpy), ("{pandas}", target.pandas), ("{scala}", target.scala),
+        ("{spark}", target.spark), ("{java}", target.java),
+    ):
+        text = text.replace(key, value)
+    return text
+
 
 PYSPARK_GUIDE = "https://spark.apache.org/docs/4.0.0/api/python/migration_guide/pyspark_upgrade.html"
 SQL_GUIDE = "https://spark.apache.org/docs/4.0.0/sql-migration-guide.html"
@@ -28,6 +40,7 @@ PYTHON_312 = "https://docs.python.org/3/whatsnew/3.12.html"
 PYTHON_311 = "https://docs.python.org/3/whatsnew/3.11.html"
 PYTHON_310 = "https://docs.python.org/3/whatsnew/3.10.html"
 SCALA_213 = "https://docs.scala-lang.org/overviews/core/collections-migration-213.html"
+JAVA_17 = "https://docs.oracle.com/en/java/javase/17/migrate/index.html"
 
 PY = frozenset({"python"})
 SQL_LIKE = frozenset({"python", "sql", "scala", "r"})  # SQL text also appears in spark.sql("...")
@@ -54,9 +67,10 @@ class CodeRule:
     suggest: Mapping[str, str] | None = None  # replacement for the matched "name" group
 
     def finding(
-        self, match: re.Match, source: SourceFile, cell: Cell, line: SourceLine, ansi_disabled: bool
+        self, match: re.Match, source: SourceFile, cell: Cell, line: SourceLine, ansi_disabled: bool,
+        target: RuntimeFacts,
     ) -> Finding:
-        severity, detail = self.severity, self.detail
+        severity, detail = self.severity, fill_target(self.detail, target)
         if self.suggest:
             name = match.groupdict().get("name") or match.group(0)
             if name in self.suggest:
@@ -73,7 +87,7 @@ class CodeRule:
             category=self.category,
             title=self.title,
             detail=detail,
-            fix=self.fix,
+            fix=fill_target(self.fix, target),
             confidence=self.confidence,
             reference=self.reference,
             location=Location(
@@ -129,6 +143,14 @@ def _python310(t: Transition) -> bool:
 
 def _scala213(t: Transition) -> bool:
     return t.crosses("scala", "2.13")
+
+
+def _java11(t: Transition) -> bool:
+    return t.crosses("java", "11")
+
+
+def _java17(t: Transition) -> bool:
+    return t.crosses("java", "17")
 
 
 def _dbr173(t: Transition) -> bool:
@@ -221,7 +243,7 @@ CODE_RULES: tuple[CodeRule, ...] = (
     CodeRule(
         "ANSI005", "ansi-mode", "Code sets spark.sql.ansi.enabled", Severity.INFO,
         SQL_LIKE, _rx(r"spark\.sql\.ansi\.enabled"), _spark4,
-        "This code sets ANSI mode itself, which overrides the 17.3 default for the session.",
+        "This code sets ANSI mode itself, which overrides the {target} default (on) for the session.",
         "Confirm the value is intentional; turning ANSI off hides errors but keeps old semantics.",
         ANSI_DOC, "high",
     ),
@@ -231,7 +253,7 @@ CODE_RULES: tuple[CodeRule, ...] = (
         PY, _rx(r"import\s+pyspark\.pandas|from\s+pyspark\s+import\s+pandas|from\s+pyspark\.pandas\s+import|\.pandas_api\s*\("),
         _spark4,
         "In Spark 4.0 the pandas API on Spark raises an exception when ANSI mode is on, which is "
-        "the default on 17.3.",
+        "the default on {target}.",
         "Set the pandas-on-Spark option compute.fail_on_ansi_mode to False (results can differ), "
         "or run this job with spark.sql.ansi.enabled=false.",
         PYSPARK_GUIDE, "high", ansi_sensitive=True,
@@ -338,8 +360,8 @@ CODE_RULES: tuple[CodeRule, ...] = (
     CodeRule(
         "NP001", "numpy-2", "Name removed from the NumPy 2.0 namespace", Severity.HIGH,
         PY, _rx(r"\b(?:np|numpy)\.(?P<name>" + "|".join(_NUMPY_2_REMOVED) + r")\b"), _numpy2,
-        "This name was removed from the main numpy namespace in NumPy 2.0 (17.3 LTS ships "
-        "NumPy 2.1.3), so it raises AttributeError.",
+        "This name was removed from the main numpy namespace in NumPy 2.0 ({target} ships "
+        "NumPy {numpy}), so it raises AttributeError.",
         "Use the replacement named in the detail.", NUMPY_2, "high",
         file_requires=_USES_NUMPY, suggest=_NUMPY_2_REMOVED,
     ),
@@ -362,7 +384,7 @@ CODE_RULES: tuple[CodeRule, ...] = (
     CodeRule(
         "PY001", "python-3.12", "distutils was removed", Severity.HIGH,
         PY, _rx(r"^\s*(?:import|from)\s+distutils\b"), _python312,
-        "The distutils module was removed in Python 3.12 (17.3 LTS runs Python 3.12.3).",
+        "The distutils module was removed in Python 3.12 ({target} runs Python {python}).",
         "Use setuptools, packaging.version or shutil instead.", PYTHON_312, "high",
     ),
     CodeRule(
@@ -419,7 +441,7 @@ CODE_RULES: tuple[CodeRule, ...] = (
     CodeRule(
         "PY009", "python-3.12", "Hard-coded Python version path", Severity.MEDIUM,
         SCRIPTS, _rx(r"\bpython3\.(?:[0-9]|1[01])(?![\d])"), _python312,
-        "17.3 LTS runs Python 3.12, so paths and commands naming an older python3.x won't exist.",
+        "{target} runs Python {python}, so paths and commands naming an older python3.x won't exist.",
         "Use python3, /databricks/python3/bin/python or sys.executable.", PYTHON_312, "medium",
     ),
     # --- Spark 4.0 / Databricks Runtime 17.3 --------------------------------
@@ -433,7 +455,7 @@ CODE_RULES: tuple[CodeRule, ...] = (
     CodeRule(
         "SPK002", "dbr-17.3", "Auto Loader incremental listing default changed", Severity.MEDIUM,
         SQL_LIKE, _rx(r"(?i)format\(\s*[\"']cloudFiles[\"']\s*\)|\bcloud_files\s*\("), _dbr173,
-        "On 17.3 the cloudFiles.useIncrementalListing default changed from auto to false, so "
+        "From DBR 17.3 the cloudFiles.useIncrementalListing default changed from auto to false, so "
         "Auto Loader does full directory listings, which can be slower and costlier.",
         "Set cloudFiles.useIncrementalListing to auto to keep the old behavior, or use file "
         "notification mode.",
@@ -468,11 +490,26 @@ CODE_RULES: tuple[CodeRule, ...] = (
         "Use jakarta.servlet.", SQL_GUIDE, "high",
     ),
     CodeRule(
+        "SPK008", "java-17", "Java EE API removed from the JDK", Severity.HIGH,
+        SCALA,
+        _rx(
+            r"\bjavax\.(?:xml\.bind|xml\.ws|jws|activation|annotation\.(?:PostConstruct|PreDestroy|Generated))\b"
+            r"|\bsun\.misc\.BASE64(?:En|De)coder\b"
+        ),
+        _java11,
+        "Java 11 removed the Java EE modules (JAXB, JAX-WS, javax.activation, common annotations) "
+        "and sun.misc.BASE64Encoder. {target} runs Java {java}, so this fails with "
+        "NoClassDefFoundError unless a library provides it.",
+        "Install the Jakarta equivalent (for example jakarta.xml.bind-api) as a library, or use "
+        "java.util.Base64.",
+        JAVA_17, "high",
+    ),
+    CodeRule(
         "SPK007", "dbr-17.3", "Streaming state store defaults changed", Severity.LOW,
         SQL_LIKE, _rx(r"\.readStream\b|(?i:\bSTREAM\s*\()"), _dbr173,
-        "17.3 turns on the RocksDB state store and changelog checkpointing by default for "
-        "Structured Streaming.",
-        "Test restarting stateful streams from their existing checkpoints on 17.3.",
+        "From DBR 17.3 the RocksDB state store and changelog checkpointing are on by default "
+        "for Structured Streaming.",
+        "Test restarting stateful streams from their existing checkpoints on {target}.",
         DBR_173_NOTES, "low",
     ),
     # --- Scala 2.13 ------------------------------------------------------------
@@ -556,7 +593,7 @@ def check_source(source: SourceFile, transition: Transition, *, ansi_disabled: b
                     continue
                 hits[rule.rule_id] = hits.get(rule.rule_id, 0) + 1
                 if hits[rule.rule_id] <= MAX_HITS_PER_RULE:
-                    findings.append(rule.finding(match, source, cell, line, ansi_disabled))
+                    findings.append(rule.finding(match, source, cell, line, ansi_disabled, transition.target))
     for rule in rules:
         extra = hits.get(rule.rule_id, 0) - MAX_HITS_PER_RULE
         if extra > 0:

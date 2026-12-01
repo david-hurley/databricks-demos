@@ -27,6 +27,9 @@ clusters) and checks every expected finding. See `validation/README.md` for the 
 - [x] `teardown`: folder and all 12 jobs deleted, verified
 
 ## Notes
-- Not run: `notebook-run --mode dedicated` on 14.3 (optional; no-isolation is the customer's mode).
-- Still only provable at the customer: reading their DBFS / mount files and writing tables to
-  their real `hive_metastore`. The preflight checks both.
+- The live `seed`, `run`, `notebook-run`, `preflight-run` and `teardown` commands used above have
+  since been removed. `validation/harness.py offline` now checks the same 12-job estate in memory
+  (12/12 pass on 2026-11-30) and cannot create, run or delete workspace resources.
+- Table writing was removed with them, so the customer run needs no `hive_metastore` write access.
+- Not run: dedicated access mode on 14.3 (optional; no-isolation is the customer's mode).
+- Still only provable at the customer: reading their DBFS / mount files. The preflight checks it.

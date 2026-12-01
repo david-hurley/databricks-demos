@@ -16,5 +16,10 @@ SciPy (1.11.2) and matplotlib (3.8). These are marked `medium` confidence in `PI
 - [ ] Candidates: pandas `numeric_only` reductions, implicit coercion on INSERT, Delta protocol
       features, egg support boundary, no-isolation access mode availability on 17.3
 - [ ] Add a rule per confirmed miss from the customer run
+- [x] Java 8 → 17 and library-build rules for 14.3 → 16.4 (2026-12-01): SPK008, CMP012–CMP015,
+      LIB006–LIB010, and a Java 17 variant of LIB003; validation job `legacy_jvm_cluster`
+- [ ] Pins that downgrade libraries the target already ships (needs per-runtime package lists)
+- [ ] Java 17 checks inside init scripts (JVM flags, `python3.x` paths are already covered)
+- [ ] Confirm the removed-JVM-option list (`_REMOVED_JVM_FLAGS`) against JDK 17 behavior
 
 ## Notes

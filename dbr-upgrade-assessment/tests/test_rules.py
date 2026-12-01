@@ -54,6 +54,24 @@ def test_comments_are_ignored():
     assert rule_ids(python_file("import pandas as pd\n# df.iteritems() used to work\n")) == []
 
 
+def test_rule_text_names_the_selected_target():
+    import re
+
+    from dbr_assess.rules import CODE_RULES, PIN_RULES
+    from dbr_assess.rules.code_rules import fill_target
+
+    placeholder = re.compile(r"\{(?:target|python|numpy|pandas|scala|spark|java)\}")
+    for facts in (facts_for((16, 4)), TARGET, facts_for((18, 0))):
+        for text in [*(r.detail for r in CODE_RULES), *(r.fix for r in CODE_RULES), *(r.detail for r in PIN_RULES)]:
+            assert not placeholder.search(fill_target(text, facts))
+    to_16 = Transition(facts_for((13, 3)), facts_for((16, 4)))
+    [finding] = check_source(python_file("import distutils\n"), to_16)
+    assert "DBR 16.4 LTS runs Python 3.12.3" in finding.detail and "17.3" not in finding.detail
+    to_18 = Transition(facts_for((13, 3)), facts_for((18, 0)))
+    findings, _ = check_task(Task("t", "jar", Compute("c", "job_cluster"), detail="Main"), to_18)
+    assert findings[0].title == "JAR task's build is unverified for DBR 18.0"
+
+
 def test_numpy_removals_suggest_replacements():
     code = "import numpy as np\na = np.float_(1)\nb = np.float64(1)\nc = np.NaN\nd = np.float(2)\n"
     findings = check_source(python_file(code), FROM_13)
@@ -221,3 +239,97 @@ def test_pins_for_python_versions_the_target_does_not_run_are_skipped():
     assert check_requirement(old_python_only, FROM_13, Location(resource="x")) is None
     finding = check_requirement(newer_python_only, FROM_13, Location(resource="x"))
     assert finding.title == "pandas pinned below 2.0"
+
+
+# --- Java 17, library builds and cluster settings (14.3 -> 16.4) ---------------
+
+TO_164 = Transition(facts_for((14, 3)), facts_for((16, 4)))
+STAY_164 = Transition(facts_for((16, 4)), facts_for((16, 4)))
+
+
+def jar(name: str) -> dict:
+    return {"jar": f"dbfs:/FileStore/libraries/{name}"}
+
+
+def library_rules(libraries, transition=TO_164) -> list[str]:
+    return [finding.rule_id for finding in check_libraries(libraries, transition, "cluster libraries")]
+
+
+@pytest.mark.parametrize(
+    "library, expected",
+    [
+        (jar("monitoring_1.0.0.dbr-14.3-lts.jar"), ["LIB006"]),
+        (jar("monitoring_1.0.0.dbr-16.4-lts.jar"), ["LIB003"]),  # built for the target: only the Java note
+        (jar("mssql-jdbc-11.2.2.jre8.jar"), ["LIB007"]),
+        (jar("mssql-jdbc-12.8.1.jre11.jar"), ["LIB003"]),
+        ({"maven": {"coordinates": "com.microsoft.sqlserver:mssql-jdbc:11.2.2.jre8"}}, ["LIB007"]),
+        (jar("spark-excel_2.12-3.4.1_0.20.3.jar"), ["LIB008"]),
+        (jar("spark-excel_2.12-3.5.1_0.20.4.jar"), ["LIB003"]),
+        ({"maven": {"coordinates": "com.crealytics:spark-excel_2.12:3.4.1_0.20.3"}}, ["LIB008"]),
+        (jar("log4j-core-2.17.2.jar"), ["LIB009"]),
+        ({"maven": {"coordinates": "org.apache.logging.log4j:log4j-slf4j-impl:2.17.2"}}, ["LIB009"]),
+        (jar("spark-xml_2.12-0.17.0.jar"), ["LIB010"]),
+        (jar("azure-data-lake-store-sdk-2.3.9.jar"), ["LIB010"]),
+        (jar("httpclient-4.5.14.jar"), ["LIB003"]),
+        ({"maven": {"coordinates": "org.apache.httpcomponents:httpclient:4.5.14"}}, []),
+    ],
+)
+def test_jvm_library_rules_for_14_3_to_16_4(library, expected):
+    assert library_rules([library]) == expected
+
+
+def test_jvm_library_rules_need_the_change_they_describe():
+    # Already on 16.4: Java and logging don't change, but a 14.3 build or a Spark 3.4 build is still wrong.
+    libraries = [jar("mssql-jdbc-11.2.2.jre8.jar"), jar("log4j-core-2.17.2.jar"), jar("spark-xml_2.12-0.17.0.jar"),
+                 jar("monitoring_1.0.0.dbr-14.3-lts.jar"), jar("spark-excel_2.12-3.4.1_0.20.3.jar")]
+    assert library_rules(libraries, STAY_164) == ["LIB006", "LIB008"]
+    # 13.3 -> 14.3 stays on Java 8.
+    to_143 = Transition(facts_for((13, 3)), facts_for((14, 3)))
+    assert "LIB007" not in library_rules([jar("mssql-jdbc-11.2.2.jre8.jar")], to_143)
+
+
+def test_slf4j_1_binding_is_called_out():
+    [finding] = check_libraries([jar("log4j-slf4j-impl-2.17.2.jar")], TO_164, "x")
+    assert "SLF4J 1.x" in finding.detail and "DBR 16.4 LTS" in finding.detail
+
+
+def legacy_cluster(**overrides) -> Compute:
+    settings = dict(
+        spark_version="14.3.x-scala2.12",
+        spark_conf={
+            "spark.databricks.cluster.profile": "serverless",
+            "spark.databricks.python.defaultPythonRepl": "pythonshell",
+            "spark.driver.extraClassPath": "/dbfs/FileStore/logging-configs/",
+            "spark.executor.extraJavaOptions": "-XX:+UseConcMarkSweepGC -XX:+PrintGCDateStamps -Xmx4g",
+        },
+        spark_env_vars={"PIP_FIND_LINKS": "file:///dbfs/FileStore/libraries", "PIP_NO_INDEX": "1"},
+    )
+    settings.update(overrides)
+    return Compute("all-purpose cluster 'etl'", "existing_cluster", **settings)
+
+
+def test_cluster_settings_for_14_3_to_16_4():
+    by_rule = {finding.rule_id: finding for finding in check_compute(legacy_cluster(), TO_164)}
+    assert set(by_rule) == {"CMP012", "CMP013", "CMP014", "CMP015"}
+    assert by_rule["CMP012"].severity == Severity.HIGH and "cp312" in by_rule["CMP012"].detail
+    assert "--python-version 3.12" in by_rule["CMP012"].fix
+    assert "PrintGCDateStamps, UseConcMarkSweepGC" in by_rule["CMP014"].detail
+    assert "pythonshell" in by_rule["CMP013"].snippet
+
+
+def test_cluster_settings_negative_controls():
+    # find-links without no-index falls back to PyPI: still reported, but medium.
+    links_only = legacy_cluster(spark_env_vars={"PIP_FIND_LINKS": "file:///dbfs/libs"})
+    [pip] = [f for f in check_compute(links_only, TO_164) if f.rule_id == "CMP012"]
+    assert pip.severity == Severity.MEDIUM
+    # Same Python, same Java and same runtime: none of these apply.
+    assert [f.rule_id for f in check_compute(legacy_cluster(spark_version="16.4.x-scala2.12"), STAY_164)] == []
+    modern = legacy_cluster(spark_conf={"spark.executor.extraJavaOptions": "-XX:+UseG1GC"}, spark_env_vars={})
+    assert [f.rule_id for f in check_compute(modern, TO_164)] == []
+
+
+def test_removed_java_ee_imports_in_scala():
+    source = SourceFile("/Users/someone@example.com/u.scala", "scala", "file",
+                        "import javax.xml.bind.DatatypeConverter\nimport java.util.Base64\n")
+    assert rule_ids(source, TO_164) == ["SPK008"]
+    assert rule_ids(source, STAY_164) == []

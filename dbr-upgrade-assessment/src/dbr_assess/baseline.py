@@ -1,6 +1,6 @@
 """Snapshot of the runtime the assessment itself runs on.
 
-Recorded for context: it shows what the customer's current runtime actually
+Recorded for context: it shows what the current runtime actually
 provides, and flags when its library versions differ from the release notes
 (for example because of cluster-installed libraries).
 """

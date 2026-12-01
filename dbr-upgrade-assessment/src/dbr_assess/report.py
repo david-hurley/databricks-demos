@@ -98,6 +98,33 @@ def to_json(result: AssessmentResult) -> str:
 
 # -- Markdown -----------------------------------------------------------------
 
+def cluster_findings(result: AssessmentResult) -> list[tuple[str, list, list[str]]]:
+    """Findings on all-purpose clusters, once per cluster, with the jobs that use each cluster."""
+    clusters: dict[str, dict] = {}
+    for job in result.jobs:
+        for finding in job.findings:
+            resource = finding.location.resource or ""
+            if finding.location.path or not resource.startswith("all-purpose cluster"):
+                continue
+            entry = clusters.setdefault(resource.removesuffix(" libraries"), {"findings": {}, "jobs": {}})
+            entry["findings"].setdefault((finding.rule_id, finding.title, finding.snippet), finding)
+            entry["jobs"][job.job.job_id] = job.job.name
+    return [
+        (
+            label,
+            sorted(entry["findings"].values(), key=lambda f: (-int(f.severity), f.rule_id, f.snippet)),
+            list(entry["jobs"].values()),
+        )
+        for label, entry in sorted(clusters.items())
+    ]
+
+
+_CLUSTERS_NOTE = (
+    "Findings on all-purpose clusters, listed once per cluster. They also count toward each job "
+    "that uses the cluster."
+)
+
+
 def _md(text) -> str:
     """Text for a Markdown table cell: HTML-escaped (so a job named '<etl>' shows), one line."""
     escaped = html.escape(str(text if text is not None else ""), quote=False)
@@ -144,6 +171,22 @@ def to_markdown(result: AssessmentResult) -> str:
             f"| {counts['blocker']} | {counts['high']} | {counts['medium']} | {counts['low']} "
             f"| {_md(health.last if health and health.last else '-')} | {len(job.gaps)} |"
         )
+    clusters = cluster_findings(result)
+    if clusters:
+        lines += ["", "## Clusters", "", _CLUSTERS_NOTE]
+        for label, findings, jobs in clusters:
+            lines += [
+                "", f"### {_md(label)}", "", f"Used by: {_md(', '.join(jobs))}", "",
+                "| Severity | Rule | Where | Issue | Fix |", "| :-- | :-- | :-- | :-- | :-- |",
+            ]
+            for finding in findings:
+                where = _md(finding.location.label())
+                if finding.snippet:
+                    where = f"{where}: {_md_code(finding.snippet[:120])}"
+                lines.append(
+                    f"| {finding.severity.label} | {finding.rule_id} | {where} "
+                    f"| **{_md(finding.title)}**. {_md(finding.detail)} | {_md(finding.fix)} |"
+                )
     lines += ["", "## Job details"]
     for job in _sorted_jobs(result):
         lines += _markdown_job(job)
@@ -255,7 +298,28 @@ def to_html(result: AssessmentResult) -> str:
             f"<td>{counts['low']}</td><td>{_e(health.last if health and health.last else '-')}</td>"
             f"<td>{len(job.gaps)}</td></tr>"
         )
-    parts.append("</table><h3>Job details</h3>")
+    parts.append("</table>")
+    clusters = cluster_findings(result)
+    if clusters:
+        parts.append(f"<h3>Clusters</h3><p>{_e(_CLUSTERS_NOTE)}</p>")
+        for label, findings, jobs in clusters:
+            parts.append(
+                f"<details><summary>{_e(label)} <span style='font-weight:400'>{len(findings)} "
+                f"finding(s), used by {len(jobs)} job(s)</span></summary>"
+                f"<p>Used by: {_e(', '.join(jobs))}</p>"
+                "<table><tr><th>Severity</th><th>Rule</th><th>Where</th><th>Issue</th><th>Fix</th></tr>"
+            )
+            for finding in findings:
+                where = _e(finding.location.label())
+                if finding.snippet:
+                    where += f": <code>{_e(finding.snippet[:120])}</code>"
+                parts.append(
+                    f"<tr><td>{_tag(finding.severity.label)}</td><td>{_e(finding.rule_id)}</td>"
+                    f"<td>{where}</td><td><b>{_e(finding.title)}</b>. {_e(finding.detail)}</td>"
+                    f"<td>{_e(finding.fix)}</td></tr>"
+                )
+            parts.append("</table></details>")
+    parts.append("<h3>Job details</h3>")
     for job in _sorted_jobs(result):
         parts.append(_html_job(job))
     if result.errors:

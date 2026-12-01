@@ -8,6 +8,8 @@ or delete customer resources.
 The fixtures cover:
 
 - Legacy job settings and runtime keys, access modes, init scripts, libraries, containers, and Git sources.
+- A 14.3 cluster with an offline pip folder, High Concurrency settings, a removed JVM option, a DBFS
+  classpath, and JARs built for another runtime, Java 8 or another Spark version.
 - Workspace notebook parsing, cell/line mapping, `%run` chains, SQL, Python, and Scala rules.
 - Missing sources, unsupported sources, binary code, and readiness coverage gaps.
 - Positive findings and negative controls such as `results.append`, `np.float64`, `TRY_CAST`, and

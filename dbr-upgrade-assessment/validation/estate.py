@@ -177,5 +177,32 @@ def estate(root: str, node_type: str) -> list[JobSpec]:
             config=["LIB004"],
             optional=True,
         ),
+        JobSpec(
+            "legacy_jvm_cluster",
+            "DBR 14.3: offline pip folder, High Concurrency settings, Java 8 JVM options and JARs",
+            _settings("legacy_jvm_cluster", [_notebook(
+                "clean", clean, job_cluster_key="jvm",
+                libraries=[
+                    {"jar": "dbfs:/FileStore/libraries/monitoring_1.0.0.dbr-14.3-lts.jar"},
+                    {"jar": "dbfs:/FileStore/libraries/mssql-jdbc-11.2.2.jre8.jar"},
+                    {"jar": "dbfs:/FileStore/libraries/log4j-core-2.17.2.jar"},
+                    {"maven": {"coordinates": "com.crealytics:spark-excel_2.12:3.4.1_0.20.3"}},
+                    {"maven": {"coordinates": "com.databricks:spark-xml_2.12:0.17.0"}},
+                ],
+            )], job_clusters=[{"job_cluster_key": "jvm", "new_cluster": _cluster(
+                "14.3.x-scala2.12", node_type, data_security_mode="NONE",
+                spark_conf={
+                    "spark.databricks.cluster.profile": "serverless",
+                    "spark.databricks.python.defaultPythonRepl": "pythonshell",
+                    "spark.driver.extraClassPath": "/dbfs/FileStore/logging-configs/",
+                    "spark.executor.extraJavaOptions": "-XX:+UseConcMarkSweepGC",
+                },
+                spark_env_vars={"PIP_FIND_LINKS": "file:///dbfs/FileStore/libraries", "PIP_NO_INDEX": "1"},
+            )}]),
+            readiness="blocked",
+            config=["CMP012", "CMP013", "CMP014", "CMP015", "LIB006", "LIB007", "LIB009",
+                    "LIB001", "LIB008", "LIB001", "LIB010"],
+            optional=True,
+        ),
     ]
     return specs

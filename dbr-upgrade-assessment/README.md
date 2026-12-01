@@ -1,44 +1,31 @@
 # Databricks Runtime upgrade assessment
 
-Finds what may break when your jobs move to **Databricks Runtime 16.4 LTS** by default.
-It reads job settings and source code without running or changing jobs or clusters. The default
-CLI makes only GET requests to the workspace and writes reports only on your local machine.
+Checks your jobs for code and settings that may break on **Databricks Runtime 16.4 LTS**, and gives
+each job a readiness level.
 
-## Run from your laptop (recommended)
+## What it does
 
-```bash
-cd dbr-upgrade-assessment
-uv pip install -e '.[local]'
-dbr-assess --profile <profile> --job-id <job-id> --out ./assessment
-```
+* Reads each job's settings, its cluster settings, and the notebooks and files it runs.
+* Flags what changes between the job's current runtime and 16.4: for example Python 3.12 removals,
+  Java 17, library versions and builds, and cluster settings.
+* Shows the report in the notebook.
 
-Choose the profile yourself; it is required so the tool cannot silently select the wrong workspace.
-Repeat `--job-id` to assess several jobs, or omit it to assess up to 200 jobs. Use `--max-jobs 0`
-for no limit. To assess a different runtime, add `--target 17.3` (or another supported target).
+It only reads. It does not run, change, start or stop any job, cluster or pipeline, and it writes no
+tables or files. It reads code but does not run it, so a clean result still needs a test run.
 
-The command writes `report.html`, `report.md`, and `assessment.json` under `./assessment`. It does
-not upload them. API reads can still appear in normal platform audit logs.
+## Run it in your workspace
 
-## Run in a workspace
+1. **Create a cluster just for this run**: single node, Databricks Runtime 16.4 LTS
+   (`16.4.x-scala2.12`), Dedicated access mode assigned to you, 4 cores / 16 GB, no libraries or init
+   scripts, auto-terminate after 30 minutes.
+2. **Import this folder** into your workspace, for example under `/Workspace/Users/<you>/dbr-assess`.
+3. **Open `notebooks/preflight`**, attach the cluster, and click **Run all**.
+4. **Open `notebooks/run_assessment`** on the same cluster. Leave `job_ids` empty to assess every job
+   you can see (up to 200), or list a few job IDs to start. Click **Run all**; the report appears at
+   the bottom.
+5. **Delete the cluster** when you're done.
 
-The notebook displays the same HTML report without saving workspace files or tables:
-
-1. Import this folder into your workspace. This step creates the tool's own workspace files:
-
-   ```bash
-   databricks workspace import-dir ./dbr-upgrade-assessment /Workspace/Users/<you>/dbr-assess --profile <profile>
-   ```
-
-2. Open `notebooks/preflight`, attach it to an existing cluster on DBR 13.3 LTS or later, and click
-   **Run all**. The preflight makes only GET requests; it has no file or table write checks.
-3. Open `notebooks/run_assessment` on the same cluster. In `job_ids`, list a few job IDs to start,
-   or leave it empty to assess up to 200 jobs. `target_dbr` defaults to `16.4`.
-4. Click **Run all**. The report appears at the bottom of the notebook. Nothing is uploaded and no
-   result tables are created.
-
-Running a notebook consumes the attached cluster and produces normal platform audit records. The
-assessment never starts, stops, creates, or changes a cluster. Run as a workspace admin only when
-you need visibility into every job; otherwise use a least-privilege identity and selected job IDs.
+Run as a workspace admin to include every job; otherwise only jobs you can see are assessed.
 
 ## How to read the preflight
 
@@ -48,31 +35,28 @@ you need visibility into every job; otherwise use a least-privilege identity and
 | Ready to run the assessment. First read What to do for: ... | Read those rows; the report will miss what they describe. |
 | Fix these, then run this preflight again: ... | Follow the *What to do* column, then rerun preflight. |
 
+If it fails on sign-in or package import, change the cluster's access mode to No isolation shared.
+
 ## How to read the report
 
-**Each job gets one readiness level.** The summary counts them, and the jobs table lists the worst first.
+Each job gets one readiness level; the jobs table lists the worst first.
 
 | Readiness | Meaning | What to do |
 | :-- | :-- | :-- |
-| blocked | Will fail on the selected target | Fix it before upgrading |
+| blocked | Will fail on 16.4 | Fix it before upgrading |
 | needs changes | Very likely to fail, or to give different results | Make the listed changes |
 | review | Might behave differently | The job's owner decides |
-| no issues found | Known rules matched and all relevant code was read; not proof it works | Test it on the selected target |
-| not assessed | Some relevant code couldn't be read | Read *Not analyzed* and check it by hand |
+| no issues found | No known issue, and all its code was read; not proof it works | Test it on 16.4 |
+| not assessed | Some code couldn't be read (for example JARs or code in Git) | Read *Not analyzed* and check it by hand |
 
-Open a job's details for the source location, issue, suggested fix, severity, and confidence. Check
+Each job's details show where the issue is, what to change, and how confident the finding is. Check
 low-confidence findings by hand.
-
-**LLM review is disabled by default.** Setting `llm_endpoint` or `--llm-endpoint` explicitly opts
-into endpoint invocations, serving charges, and any endpoint/inference logging. Explicit external-
-model endpoints are refused, including legacy endpoint configurations. Custom endpoints must be
-trusted with your source code: their model code and network behavior are outside this tool's control.
-Invocations are never retried automatically.
 
 ## Then
 
 1. Give each blocked and needs-changes job to its owner to fix.
 2. Run the assessment again.
-3. Test each job on the selected target before switching. The assessment reads code; it doesn't run it.
+3. Test each job on 16.4 before switching.
 
-More detail: [docs/reference.md](docs/reference.md)
+Cluster JSON, other target runtimes, running from a laptop, and limits:
+[docs/reference.md](docs/reference.md)

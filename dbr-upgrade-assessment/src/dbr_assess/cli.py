@@ -2,7 +2,7 @@
 
     dbr-assess --profile <profile> --target 16.4 --out ./assessment
 
-The CLI is the customer entry point. It writes reports only on the local machine
+The CLI is the laptop entry point. It writes reports only on the local machine
 and uses GET-only workspace APIs unless LLM review is explicitly enabled.
 """
 
